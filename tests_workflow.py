@@ -28,6 +28,22 @@ def bound(t, i): return [v for v in args(t, i).values() if isinstance(v, str) an
 def bound_to(t, i, j): return any(f"{{{{s{j + 1}." in v for v in bound(t, i))
 
 
+# ---------------------------------------------------------------- 0. template-style descriptions: trigger clauses and several apps in one clause
+G = "template"
+t = run("Whenever you get a new email in Gmail with an attachment, this Zap will save it to the Google Drive folder you want")
+check(G, "trigger clause + two apps: Gmail step first, then a Google Drive step", apps(t)[:1] == ["gmail"] and "googledrive" in apps(t) and len(t["steps"]) == 2, tools(t))
+check(G, "trigger step is a read tool", t["steps"][0]["tool"] and "GET" in t["steps"][0]["tool"] or "FETCH" in (t["steps"][0]["tool"] or "") or "LIST" in (t["steps"][0]["tool"] or ""), tools(t))
+t = run("With this Gmail integration, you can forward each new email in your Google inbox to a specified Slack channel!")
+check(G, "two apps in one clause: Gmail step then Slack step", apps(t) == ["gmail", "slack"], tools(t))
+t = run("Don't waste your time manually checking email. With this Gmail integration, you can forward each new email in your Google inbox to a specified Slack channel!")
+check(G, "negated filler sentence is not a step", apps(t) == ["gmail", "slack"], tools(t))
+t = run("With this workflow, you can automatically send an email and add lead details to a spreadsheet every time a new lead comes into Facebook Lead Ads.")
+check(G, "'every time X' is its own first step (Facebook), then the two actions", len(t["steps"]) == 3 and apps(t)[0] == "facebook", tools(t))
+t = run("Send a Slack message to #ops when the deployment fails")
+check(G, "unchanged: single-app request with a 'when' clause", "SLACK" in (t["steps"][-1]["tool"] or ""), tools(t))
+t = run("Post a message in #ops on Slack")
+check(G, "unchanged: plain one-step request stays one step", len(t["steps"]) == 1 and apps(t) == ["slack"], tools(t))
+
 # ---------------------------------------------------------------- 1. multi-tool chains
 G = "chain"
 t = run("Write a voiceover with ElevenLabs saying 'The ocean never stops moving', generate a 10 second Higgsfield video of waves crashing at sunset, upload it to YouTube as unlisted titled 'Keep Moving', then post the YouTube link in #content on Slack")

@@ -399,6 +399,8 @@ CONNECTIVES = [
 ]
 COND_RE = re.compile(r"^(?:if|when|in case)\s+(.+?),\s*(?:then\s+)?(.+)$", re.I)
 LOOP_RE = re.compile(r"^for (?:each|every)\s+(.+?),\s*(.+)$", re.I)
+TRIGGER_WORDS = {"when", "whenever", "once"}
+TRIGGER_LEAD_RE = re.compile(r"^(?:whenever|when|once|every time|each time)\s+", re.I)
 
 
 # Heavy, read-only pieces are process-wide (one load for all Streamlit sessions).
@@ -502,7 +504,120 @@ class Agent:
             cuts.append((doc[k].idx, h.idx))
         return cuts
 
+    def _seg_ok(self, s):
+        """A candidate piece is a step when some tool matches it confidently (inside the apps it names)."""
+        s = s.strip(" ,.")
+        if len(s.split()) < 2:
+            return False
+        inner = COND_RE.match(s) or LOOP_RE.match(s)
+        body = inner.group(2) if inner else s
+        if any(u.lower() in body.lower() for u in getattr(self, "_unknown", [])):
+            return True               # a step that names an app we do not have is still a step (answered later)
+        r = self.rank(body, detect_target_apps(body) or None)
+        return r and r[0][1] >= SPLIT_THRESHOLD
+
+    def _trigger_ok(self, s):
+        """An event clause becomes a step only when it is something a tool can observe: the best tool inside the apps it names is a read/list/fetch one."""
+        s = s.strip(" ,.")
+        r = self.rank(s, detect_target_apps(s) or None) if len(s.split()) > 1 else None
+        return bool(r) and r[0][1] >= SPLIT_THRESHOLD and self.index.by_name[r[0][0]].get("cls") == "read"
+
+    # ------------------------------------------------------------------ trigger / event clauses, negated fillers, several apps in one clause
+    def _parse(self, text, protected=()):
+        nlp = models.get().get("nlp")
+        if nlp is None:
+            return None
+        masked = list(text)
+        for a, b in protected:
+            masked[a:b] = "Q" * (b - a)
+        return nlp("".join(masked))
+
+    def trigger_cut(self, text, protected):
+        """An event clause ("whenever you get X", "every time a new Y comes in", "once Z is added") is the trigger of the automation: its own
+        first step, then the rest. Found with the grammar parse: an adverbial clause marked by a time conjunction. -> (trigger text, rest) or None."""
+        if COND_RE.match(text.strip()):
+            return None                                   # "if/when X, do Y" at the start keeps its existing condition handling
+        doc = self._parse(text, protected)
+        if doc is None:
+            return None
+        for tk in doc:
+            span = None
+            if tk.dep_ == "advcl" and tk.pos_ in ("VERB", "AUX") and any(c.dep_ in ("advmod", "mark") and c.lower_ in TRIGGER_WORDS for c in tk.children):
+                span = (tk.left_edge.i, tk.right_edge.i)                  # "whenever you get X"
+            elif tk.lower_ == "time" and tk.dep_ == "npadvmod" and any(d.lower_ in ("every", "each") for d in tk.children):
+                cl = [c for c in tk.children if c.dep_ in ("relcl", "acl", "advcl")]
+                if cl:
+                    span = (tk.left_edge.i, cl[0].right_edge.i)           # "every time a new lead comes in"
+            if span is None:
+                continue
+            a, b = doc[span[0]].idx, doc[span[1]].idx + len(doc[span[1]])
+            trig = TRIGGER_LEAD_RE.sub("", text[a:b]).strip(" ,.;")
+            rest = re.sub(r"\s+", " ", text[:a] + " " + text[b:]).strip(" ,.;")
+            rest = re.sub(r"\s+([,.;!?])", r"\1", rest).strip(" ,.;")
+            if len(trig.split()) < 3 or len(rest.split()) < 2:
+                continue
+            return trig, rest
+        return None
+
+    def _negated_command(self, text, protected=()):
+        """"Don't waste your time ..." (negated imperative, no subject): advice around the automation, not an action to run."""
+        doc = self._parse(text, protected)
+        if doc is None:
+            return False
+        roots = [t for t in doc if t.dep_ == "ROOT"]
+        return bool(roots) and any(c.dep_ == "neg" for c in roots[0].children) and not any(c.dep_ in ("nsubj", "nsubjpass", "expl") for c in roots[0].children)
+
+    def _by_app(self, sg):
+        """One clause names several apps but the best tool covers only one ("save new Gmail attachments to Google Drive"): one step per named
+        app, in the order the data flows (an app introduced by to/into/onto is where it ends up, so it goes last)."""
+        text = sg["text"]
+        apps = detect_target_apps(text)
+        if len(apps) < 2 or sg.get("cond") or sg.get("loop"):
+            return [sg]
+        r = self.rank(text, apps)
+        if not r:
+            return [sg]
+        covered = self.index.by_name[r[0][0]]["app"]
+        spans = []
+        t = intent_text(text)
+        _SHARED["resolver"].detect(t, verify=lambda alias: alias in _app_entities(t), spans=spans)
+        toks = re.findall(r"[a-z0-9]+", t.lower())
+        # a second app is a place of its own only when it is introduced as one ("to/in/from/with/via ... <app>"), not just mentioned
+        placed = {a for slugs, i, n in spans for a in slugs if any(w in appsmod.PREPS for w in toks[max(0, i - 3):i])}
+        extra = [a for a in apps if a != covered and a in placed and (self.rank(text, {a}) or [("", 0)])[0][1] >= SPLIT_THRESHOLD]
+        if not extra:
+            return [sg]
+
+        def order(a):
+            hits = [(i, any(w in ("to", "into", "onto") for w in toks[max(0, i - 2):i])) for slugs, i, n in spans if a in slugs]
+            return (any(d for _, d in hits), min([i for i, _ in hits] or [0]))
+        members = sorted({covered, *extra}, key=order)
+        out = []
+        for k, a in enumerate(members):
+            out.append({**sg, "apps": {a}, "link": sg["link"] if k == 0 else "seq"})
+        return out
+
     def split(self, text, timer):
+        protected = [m.span() for m in QUOTE_RE.finditer(text)]
+        out = None
+        trig = self.trigger_cut(text, protected)
+        if trig and self._trigger_ok(trig[0]) and self._seg_ok(trig[1]):
+            rest = self._split_plain(trig[1], timer)
+            rest[0]["link"] = "seq"
+            out = [{"text": trig[0], "link": "start", "cond": None, "loop": None}] + rest
+        if out is None:
+            out = self._split_plain(text, timer)
+        if len(out) > 1:
+            keep = [sg for sg in out if not self._negated_command(sg["text"])]
+            if keep and len(keep) < len(out):
+                keep[0]["link"] = "start"
+                out = keep
+        res = []
+        for sg in out:
+            res += self._by_app(sg)
+        return res
+
+    def _split_plain(self, text, timer):
         t0 = time.perf_counter()
         protected = [m.span() for m in QUOTE_RE.finditer(text)]
         cuts = []
@@ -520,23 +635,12 @@ class Agent:
         cuts.sort()
         accepted = []
 
-        def seg_ok(s):
-            s = s.strip(" ,.")
-            if len(s.split()) < 2:
-                return False
-            inner = COND_RE.match(s) or LOOP_RE.match(s)
-            body = inner.group(2) if inner else s
-            if any(u.lower() in body.lower() for u in getattr(self, "_unknown", [])):
-                return True               # a step that names an app we do not have is still a step (answered later)
-            r = self.rank(body, detect_target_apps(body) or None)
-            return r and r[0][1] >= SPLIT_THRESHOLD
-
         start = 0
         for i, (a, b, typ) in enumerate(cuts):
             left = text[start:a]
             nxt = cuts[i + 1][0] if i + 1 < len(cuts) else len(text)
             right = text[b:nxt]
-            if seg_ok(left) and seg_ok(right):
+            if self._seg_ok(left) and self._seg_ok(right):
                 accepted.append((a, b, typ))
                 start = b
         segs, start = [], 0
@@ -896,7 +1000,7 @@ class Agent:
                 if q.get("tool"):
                     prior |= cardsmod.entity_tokens(self.index.by_name[q["tool"]])
                     prior_apps.add(self.index.by_name[q["tool"]]["app"])
-            ch = self.choose_tool(sg["text"], timer, prior=prior, prior_apps=prior_apps)
+            ch = self.choose_tool(sg["text"], timer, restrict_apps=sg.get("apps"), prior=prior, prior_apps=prior_apps)
             s["ranked"], s["apps"] = ch["ranked"], ch["apps"]
             s["tool"], s["tie"] = ch["tool"], ch["tie"]
             if ch.get("unavailable"):
