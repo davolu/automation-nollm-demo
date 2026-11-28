@@ -1,0 +1,10 @@
+{
+ "gmail": ["g mail", "google mail"],
+ "googlecalendar": ["gcal", "google cal"],
+ "googledrive": ["gdrive", "g drive"],
+ "googledocs": ["gdoc", "gdocs", "google doc"],
+ "googlesheets": ["gsheet", "gsheets", "google sheet"],
+ "twitter": ["x com"],
+ "hackernews": ["hn"],
+ "outlook": ["ms outlook", "microsoft outlook"]
+}

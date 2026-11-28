@@ -1,0 +1,16 @@
+[
+  {
+    "name": "ACMECRM_CREATE_LEAD",
+    "app": "acmecrm",
+    "app_name": "AcmeCRM",
+    "app_desc": "Sales CRM for small teams.",
+    "category": "crm",
+    "title": "Create lead",
+    "desc": "Create a new sales lead in AcmeCRM.",
+    "risky": false,
+    "params": [
+      {"name": "name", "type": "str", "required": true, "desc": "Lead full name"},
+      {"name": "email", "type": "str", "required": true, "desc": "Lead email address"}
+    ]
+  }
+]

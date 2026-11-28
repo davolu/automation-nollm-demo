@@ -15,7 +15,7 @@ Stages (each timed in ms per turn):
 """
 from __future__ import annotations
 
-import copy, datetime as dt, hashlib, json, os, re, time
+import copy, datetime as dt, gzip, hashlib, json, os, re, time
 from pathlib import Path
 import threading
 
@@ -24,35 +24,36 @@ import networkx as nx
 from rank_bm25 import BM25Okapi
 
 import models
+import catalog as catmod
+import apps as appsmod
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
 TZ_NAME = os.environ.get("NOLLM_TZ", "Africa/Lagos")
 
 # ----------------------------------------------------------------------------- tunables (set on dev set, see README)
-TOPK_RETRIEVE = 12
-FUSE_LAMBDA = 20.0           # final score = cross-encoder logit + 20 * bge cosine (dev_retrieval.py: 24/28 vs 21/28 CE-only)
-NONE_THRESHOLD = 1.5         # best fused score below this -> "no tool fits" (dev junk max 1.17)
-NONE_THRESHOLD_APP = -2.0    # more lenient when the user named a connected app
-SPLIT_THRESHOLD = 0.5        # each side of a cut must reach this fused score to accept the cut
+TOPK_RETRIEVE = 32
+FUSE_LAMBDA = 50.0           # final score = cross-encoder logit + 50 * bge cosine (dev_full*.py sweeps on the full catalogue; CE alone is noisy over 100k tools)
+NONE_THRESHOLD = 20.0        # best fused score below this -> "no tool fits" (calibrate.py: dev out-of-scope requests mostly score < 20-31 (about half are caught at this catalogue size), in-scope mostly above)
+NONE_THRESHOLD_APP = 20.0    # lenient when the user named an app (candidates are restricted to it, so the model only has to pick inside it)
+SPLIT_THRESHOLD = 22.0       # each side of a cut must reach this fused score to accept the cut
 RERANK_QUERY = "how do I {}?"  # ms-marco was trained on questions; phrasing commands as questions calibrates it better (dev)
-TIE_MARGIN_CROSS_APP = 1.0   # top-2 from different apps closer than this -> ask which app
-TIE_MARGIN_SAME_APP = 0.25   # top-2 from same app closer than this -> ask which action
+TIE_MARGIN_CROSS_APP = 2.5   # top-2 from different apps closer than this -> ask which app
+TIE_MARGIN_SAME_APP = 0.6    # top-2 from same app closer than this -> ask which action
 EXTRACT_THRESHOLD = 0.45
 
 READ_VERBS = {"GET", "LIST", "SEARCH", "FIND", "FETCH", "RETRIEVE", "RECENT", "DESCRIBE", "VIEW", "READ", "QUERY",
               "LOOKUP"}
-APP_ALIASES = {
-    "gmail": ["gmail", "g mail", "google mail"], "googlecalendar": ["google calendar", "gcal", "calendar"],
-    "googledrive": ["google drive", "gdrive", "drive"], "googledocs": ["google docs", "google doc", "gdoc", "docs"],
-    "googlesheets": ["google sheets", "google sheet", "sheets", "spreadsheet"], "openweather_api": ["openweather", "weather"],
-    "composio_search": ["web search", "google search"], "hackernews": ["hacker news", "hackernews", "hn"],
-    "outlook": ["outlook"], "slack": ["slack"], "github": ["github"], "notion": ["notion"], "trello": ["trello"],
-    "asana": ["asana"], "jira": ["jira"], "zoom": ["zoom"], "dropbox": ["dropbox"], "telegram": ["telegram"],
-    "discord": ["discord"], "twitter": ["twitter", "tweet", "x.com"], "linkedin": ["linkedin"], "facebook": ["facebook"],
-    "instagram": ["instagram"], "youtube": ["youtube"], "reddit": ["reddit"], "stripe": ["stripe"],
-    "hubspot": ["hubspot"], "airtable": ["airtable"], "calendly": ["calendly"],
-}
+# App names are NOT hard-coded: they come from the catalogue metadata (apps.py) + optional data/app_aliases.json.
+# Action classes (read / create / update / delete): tools get theirs at build time from their name's leading verb
+# and the catalogue tags; a request gets its class from the first verb it contains (data/verb_seeds.json).
+CLASS_PENALTY = {("delete", "read"): 12.0, ("delete", "create"): 12.0, ("delete", "update"): 10.0,
+                 ("read", "create"): 6.0, ("read", "update"): 6.0, ("create", "update"): 3.0}   # symmetric
+TOPK_RERANK = 16
+DUP_COS = 0.93               # tools from different apps this similar are the same capability (bundle vs base app)
+PRIMARY_PERSON = re.compile(r"(recipient|^to$|^to_|attendee|invitee|assignee)", re.I)      # optional params that still name the main person
+NOT_RECIPIENT = re.compile(r"(^from|sender|reply_to|^cc$|^bcc$|owner|author)", re.I)
+STOPVALUES = {"to", "the", "a", "an", "it", "me", "my", "this", "that", "for", "of", "on", "in", "with", "and", "them"}
 PEOPLE_PARAM = re.compile(r"(email|recipient|^cc$|^bcc$|attendee|invitee|^to$|assignee)", re.I)
 TIME_PARAM = re.compile(r"(time|date|datetime|start|end|due|post_at|_at$|when|deadline)", re.I)
 TEXT_PARAM = re.compile(r"(body|text|message|content|markdown|comment|description|additional)", re.I)
@@ -84,87 +85,126 @@ def _hid(*parts, n=8):
     return hashlib.sha1("|".join(map(str, parts)).encode()).hexdigest()[:n]
 
 
-def tool_kind(name: str, app: str = "") -> str:
-    rest = name[len(app) + 1:] if app and name.lower().startswith(app.lower() + "_") else name.split("_", 1)[-1]
-    for t in rest.split("_")[:3]:
-        if t in READ_VERBS or any(t.startswith(v) and t[len(v):].isdigit() for v in READ_VERBS):
-            return "read"
-    return "write"
+def tool_kind(tool: dict) -> str:
+    """'read' for read-only tools, 'write' for everything else (unknown classes are treated as writes)."""
+    return "read" if tool.get("cls") == "read" else "write"
+
+
+_VERB_SEEDS = {}
+
+
+def _stem_variants(w):
+    out = {w}
+    for suf in ("ing", "ed", "es", "s", "d"):
+        if w.endswith(suf) and len(w) - len(suf) >= 3:
+            b = w[:-len(suf)]
+            out |= {b, b + "e"}
+            if len(b) > 3 and b[-1] == b[-2]:
+                out.add(b[:-1])
+    return out
+
+
+def request_class(text):
+    """Action class of a request = class of the first seed verb it contains (None when it has none)."""
+    if not _VERB_SEEDS:
+        seeds = json.loads((DATA / "verb_seeds.json").read_text())
+        for c, ws in seeds.items():
+            for w in ws:
+                _VERB_SEEDS.setdefault(w, c)
+    for i, w in enumerate(re.findall(r"[a-z']+", text.lower())):
+        w = w.replace("'", "")
+        if w in ("email", "message", "text", "design", "file", "open", "log", "record", "tag", "label", "star", "copy", "set") and i > 1:
+            continue                      # nouns/verbs that are usually nouns mid-sentence ("my email", "the file")
+        for v in _stem_variants(w):
+            if v in _VERB_SEEDS:
+                return _VERB_SEEDS[v]
+    return None
+
+
+_CONTENT_RE = re.compile(r"(['\"“‘]).+?(['\"”’])|#[\w-]+|\S+@\S+|https?://\S+|\+?\d{5,}")
+
+
+def intent_text(text):
+    """The request without its payload (quoted text, #channels, emails, URLs, long numbers): retrieval should match
+    what to DO, and payload words only add noise over 100k tool descriptions."""
+    t = re.sub(r"\s+", " ", _CONTENT_RE.sub(" ", text)).strip()
+    return t if len(t.split()) >= 2 else text
+
+
+def class_penalty(req, tool_cls):
+    if not req or not tool_cls or req == tool_cls:
+        return 0.0
+    return CLASS_PENALTY.get((req, tool_cls)) or CLASS_PENALTY.get((tool_cls, req)) or 0.0
 
 
 # ----------------------------------------------------------------------------- catalog / retrieval
 class ToolIndex:
-    def __init__(self, catalog):
-        self.tools = catalog
-        self.by_name = {t["name"]: t for t in catalog}
-        self.docs = [self.doc(t) for t in catalog]
-        self.rdocs = [self.rdoc(t) for t in catalog]
-        self.bm25 = BM25Okapi([self._tok(d) for d in self.docs])
-        M = models.get()
-        cache = DATA / f"tool_emb_{_hid(*self.docs, n=12)}.npy"
-        if cache.exists():
-            self.emb = np.load(cache)
-        else:
-            self.emb = M["embed"].encode(self.docs, normalize_embeddings=True, batch_size=64)
-            np.save(cache, self.emb)
+    """Thin wrapper over catalog.Catalog (two-stage retrieval over thousands of tools) + the cross-encoder rerank."""
 
-    @staticmethod
-    def doc(t):
-        app = t["app"].replace("_", " ")
-        words = " ".join(t["name"].split("_")[1:]).lower()
-        params = ", ".join(p["name"] for p in t["params"])
-        return f"{app}: {words}. {t['desc']}. Parameters: {params}"
+    def __init__(self, cat):
+        self.cat = cat
+        self.by_name = cat.by_name
+        self._qcache = {}
 
-    @staticmethod
-    def rdoc(t):  # shorter document for the cross-encoder (no parameter list; dev set: better ranking)
-        return f"{t['app'].replace('_', ' ')}: {' '.join(t['name'].split('_')[1:]).lower()}. {t['desc']}"
+    def doc(self, t):
+        a = self.cat.apps[self.cat.app_idx[t["app"]]]["name"]
+        return catmod.tool_doc(a, t["name"], t.get("title", ""), t["desc"], [p["name"] for p in t["params"]])
 
-    @staticmethod
-    def _tok(s):
-        return re.findall(r"[a-z0-9]+", s.lower())
+    def rdoc(self, i):
+        c = self.cat
+        a = c.apps[c.app_of[i]]["name"]
+        return f"{a}: {' '.join(c.names[i].split('_')[1:]).lower()}. {c.titles[i]}. {c.descs[i]}"
+
+    def qvec(self, query):
+        if query not in self._qcache:
+            if len(self._qcache) > 256:
+                self._qcache.clear()
+            self._qcache[query] = models.get()["embed"].encode([models.BGE_QUERY + query], normalize_embeddings=True)[0]
+        return self._qcache[query]
 
     def search(self, query, apps=None, k=TOPK_RETRIEVE):
-        M = models.get()
-        idx = [i for i, t in enumerate(self.tools) if not apps or t["app"] in apps]
-        if not idx:
-            idx = list(range(len(self.tools)))
-        qv = M["embed"].encode([models.BGE_QUERY + query], normalize_embeddings=True)[0]
-        dense = self.emb[idx] @ qv
-        bm = np.array(self.bm25.get_scores(self._tok(query)))[idx]
-        rd = {idx[j]: r for r, j in enumerate(np.argsort(-dense))}
-        rb = {idx[j]: r for r, j in enumerate(np.argsort(-bm))}
-        fused = sorted(idx, key=lambda i: -(1 / (60 + rd[i]) + 1 / (60 + rb[i])))
-        return fused[:k]
+        q = intent_text(query)
+        return self.cat.search(q, apps=apps, k=k, qv=self.qvec(q))
 
     def rerank(self, query, cand):
         M = models.get()
+        request = query
+        query = intent_text(query)
         q = RERANK_QUERY.format(query.strip(" ?.!"))
-        scores = M["rerank"].predict([(q, self.rdocs[i]) for i in cand], show_progress_bar=False)
-        qv = M["embed"].encode([models.BGE_QUERY + query], normalize_embeddings=True)[0]
-        scores = np.asarray(scores) + FUSE_LAMBDA * (self.emb[cand] @ qv)
+        scores = M["rerank"].predict([(q, self.rdoc(i)) for i in cand], show_progress_bar=False)
+        qv = self.qvec(query)
+        scores = np.asarray(scores) + FUSE_LAMBDA * (self.cat.emb_rows(cand) @ qv)
+        req = request_class(request)
+        if req:
+            scores = scores - np.array([class_penalty(req, self.cat.cls[i]) for i in cand])
         order = np.argsort(-scores)
-        return [(self.tools[cand[j]]["name"], float(scores[j])) for j in order]
+        return [(self.cat.names[cand[j]], float(scores[j])) for j in order]
 
 
 # ----------------------------------------------------------------------------- autocorrect
 class AutoCorrect:
-    def __init__(self, catalog, memory):
-        from symspellpy import SymSpell
-        import symspellpy
-        self.sym = SymSpell(max_dictionary_edit_distance=2, prefix_length=7)
-        self.sym.load_dictionary(os.path.join(os.path.dirname(symspellpy.__file__), "frequency_dictionary_en_82_765.txt"), 0, 1)
-        vocab = set()
-        for t in catalog:
-            vocab.update(re.findall(r"[a-z]+", (t["name"] + " " + t["desc"] + " " + t["app"]).lower()))
-            for p in t["params"]:
-                vocab.update(re.findall(r"[a-z]+", p["name"].lower()))
-        for al in APP_ALIASES.values():
-            for a in al:
-                vocab.update(a.split())
-        vocab.update(["cc", "bcc", "dm", "repo", "gist", "standup", "retro", "ok", "pls"])
-        self.domain = vocab
-        for w in vocab:
-            self.sym.create_dictionary_entry(w, 10_000_000)
+    def __init__(self, cat, memory, resolver):
+        sh = _SHARED
+        if "sym" not in sh:          # built once per process, shared by all sessions
+            from symspellpy import SymSpell
+            import symspellpy, collections
+            sym = SymSpell(max_dictionary_edit_distance=2, prefix_length=7)
+            sym.load_dictionary(os.path.join(os.path.dirname(symspellpy.__file__), "frequency_dictionary_en_82_765.txt"), 0, 1)
+            # protected words = app names/aliases + words of tool names + words of tool descriptions seen in >= 3 tools
+            # SymSpell entries (what typos can be corrected TO) = app-name words + words that occur in >= 25 tool names
+            v = json.loads(gzip.open(DATA / "full" / "vocab.json.gz", "rt").read())
+            entries = set(resolver.words) | set(v["names25"])
+            entries.update(["cc", "bcc", "dm", "repo", "gist", "standup", "retro", "ok", "pls"])
+            for t in getattr(cat, "custom", {}).values():          # custom tools' own words are protected too
+                entries.update(re.findall(r"[a-z]{3,}", (t["name"] + " " + t["desc"]).lower()))
+            sh["entries"] = entries
+            sh["domain"] = entries | set(v["desc30"]) | set(v["names2"])
+            for w in entries:
+                sym.create_dictionary_entry(w, 10_000_000)
+            sh["sym"] = sym
+        self.sym = sh["sym"]
+        self.domain = sh["domain"]
+        self.entries = sh["entries"]
         self.memory = memory
 
     def protected_words(self):
@@ -202,7 +242,8 @@ class AutoCorrect:
             if not sug:
                 return w
             best = sug[0].distance
-            dom = [x for x in sug if x.term in self.domain and x.distance <= best + (1 if len(w) >= 6 else 0)]
+            pool = self.entries if len(w) <= 4 else self.domain      # short words: only fix toward app/action words, never toward rare words (kemi -> semi)
+            dom = [x for x in sug if x.term in pool and x.distance <= best + (1 if len(w) >= 6 else 0)]
             if len(w) == 4 and not dom:
                 return w          # 4-letter unknowns (slang, names like "lofi") are only fixed toward domain words
             new = (dom[0] if dom else sug[0]).term
@@ -271,15 +312,30 @@ class Memory:
         return value.strip(), False
 
 
+_APP_ENT_CACHE = {}
+
+
+def _app_entities(text):
+    """Normalised strings GLiNER2 labels as a software app / website / service in this text (cached per text)."""
+    if text not in _APP_ENT_CACHE:
+        if len(_APP_ENT_CACHE) > 512:
+            _APP_ENT_CACHE.clear()
+        try:
+            r = models.get()["extract"].extract_entities(text, [appsmod.APP_LABEL], include_confidence=True)
+            ents = {appsmod.norm(e.get("text", "")) for e in (r.get("entities") or {}).get(appsmod.APP_LABEL, [])
+                    if e.get("confidence", 0) >= 0.6}
+        except Exception:
+            ents = set()
+        _APP_ENT_CACHE[text] = ents
+    return _APP_ENT_CACHE[text]
+
+
 def detect_apps(text):
-    low = " " + re.sub(r"[^a-z0-9. ]", " ", text.lower()) + " "
-    found = set()
-    for app, al in APP_ALIASES.items():
-        for a in al:
-            if f" {a} " in low:
-                found.add(app)
-    # "google calendar" also contains "calendar"; "google docs" vs "docs" etc. -> drop generic hits covered by specific
-    return found
+    """Slugs of the apps the user named (derived from catalogue metadata, see apps.py)."""
+    if "resolver" not in _SHARED:
+        return set()
+    t = intent_text(text)
+    return _SHARED["resolver"].detect(t, verify=lambda alias: alias in _app_entities(t))
 
 
 # ----------------------------------------------------------------------------- turn type
@@ -338,9 +394,17 @@ _SHARED_LOCK = threading.Lock()
 def get_shared():
     with _SHARED_LOCK:
         if "index" not in _SHARED:
-            catalog = json.loads((DATA / "catalog.json").read_text())
-            _SHARED["catalog"] = catalog
-            _SHARED["index"] = ToolIndex(catalog)
+            models.get()            # load the models first: their load-time peak is then not stacked on the catalog
+            try:
+                import ctypes, gc
+                gc.collect(); ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
+            cat = catmod.Catalog()
+            _SHARED["catalog"] = cat
+            _SHARED["resolver"] = appsmod.AppResolver(cat.apps)
+            cat.set_excluded(_SHARED["resolver"].variants | _SHARED["resolver"].bundles)
+            _SHARED["index"] = ToolIndex(cat)
             _SHARED["turns"] = TurnClassifier()
             _SHARED["field_emb"] = models.get()["embed"].encode(
                 list(OUT_FIELDS.values()), normalize_embeddings=True
@@ -366,7 +430,8 @@ class Agent:
         self.field_emb = shared["field_emb"]
         # Per-session memory only. Do not default to a shared file (that would leak facts across visitors).
         self.memory = Memory(memory_path or os.environ.get("NOLLM_MEMORY") or _fresh_memory_path())
-        self.ac = AutoCorrect(self.catalog, self.memory)
+        self.resolver = shared["resolver"]
+        self.ac = AutoCorrect(self.catalog, self.memory, self.resolver)
         self.tasks = []           # list of task dicts; last one is "active"
         self.history = []         # (role, text, debug)
         self._rank_cache = {}
@@ -412,6 +477,8 @@ class Agent:
                 return False
             inner = COND_RE.match(s) or LOOP_RE.match(s)
             body = inner.group(2) if inner else s
+            if any(u.lower() in body.lower() for u in getattr(self, "_unknown", [])):
+                return True               # a step that names an app we do not have is still a step (answered later)
             r = self.rank(body, detect_apps(body) or None)
             return r and r[0][1] >= SPLIT_THRESHOLD
 
@@ -442,11 +509,50 @@ class Agent:
         timer["split"] = timer.get("split", 0) + (time.perf_counter() - t0) * 1000
         return out
 
+    # ------------------------------------------------------------------ apps the user names that the catalogue lacks
+    def unknown_apps(self, text):
+        """App/website names in the request that match no catalogue app. GLiNER2 proposes software/app/website
+        entities; an entity is 'unknown' when it matches no alias and is not an ordinary English word or a known name."""
+        en = appsmod.en_counts()
+        mem = self.ac.protected_words()
+        spans = [m.span() for r in (QUOTE_RE, EMAIL_RE, URL_RE) for m in r.finditer(text)]
+        cand = []
+        for m in re.finditer(r"[A-Za-z][A-Za-z0-9]{2,}", text):
+            w = m.group(0).lower()
+            if any(a <= m.start() < b for a, b in spans):
+                continue
+            if w in en or self.resolver.is_alias_word(w) or w in mem or w in self.ac.domain:
+                continue
+            cand.append(w)
+        if not cand:
+            return []
+        t0 = time.perf_counter()
+        out = []
+        # entity models drop weaker names when a sentence already names a strong app: also look at each clause alone
+        frags = [text] + [f for f in re.split(r"\s*(?:\band then\b|\bthen\b|\band\b|[;,.])\s*", text) if any(c in f.lower() for c in cand)]
+        for frag in dict.fromkeys(frags):
+            try:
+                r = models.get()["extract"].extract_entities(frag, [appsmod.APP_LABEL], include_confidence=True)
+            except Exception:
+                continue
+            for e in (r.get("entities") or {}).get(appsmod.APP_LABEL, []):
+                name = (e.get("text") or "").strip()
+                low = appsmod.norm(name)
+                if e.get("confidence", 0) < appsmod.APP_ENTITY_CONF or not low or low in self.resolver.alias:
+                    continue
+                if any(w in cand for w in low.split()) and name not in out:
+                    out.append(name)
+        self._unk_ms = (time.perf_counter() - t0) * 1000
+        return out
+
     # ------------------------------------------------------------------ choose tool
     def choose_tool(self, text, timer, restrict_apps=None):
         t0 = time.perf_counter()
         apps = restrict_apps or detect_apps(text) or None
-        # "google calendar" mentions also hit "calendar": keep both, rank decides
+        unk = [u for u in getattr(self, "_unknown", []) if u.lower() in text.lower()]
+        if unk and not restrict_apps:
+            # the user names an app the catalogue does not have: never borrow a tool from another app
+            return {"ranked": [], "apps": sorted(apps or []), "tool": None, "tie": None, "unavailable": unk}
         cand = self.index.search(text, apps=apps)
         timer["retrieve"] = timer.get("retrieve", 0) + (time.perf_counter() - t0) * 1000
         t1 = time.perf_counter()
@@ -454,6 +560,7 @@ class Agent:
         ranked = self._rank_cache.get(key) or self.index.rerank(text, cand)
         self._rank_cache[key] = ranked
         timer["rerank"] = timer.get("rerank", 0) + (time.perf_counter() - t1) * 1000
+        ranked = self._collapse_duplicates(ranked)
         top = ranked[:5]
         res = {"ranked": top, "apps": sorted(apps or []), "tool": None, "tie": None}
         if not top or top[0][1] < (NONE_THRESHOLD_APP if apps else NONE_THRESHOLD):
@@ -471,6 +578,31 @@ class Agent:
                 else:
                     res["tie"] = [top[0][0], top[1][0]]
         return res
+
+    def _collapse_duplicates(self, ranked):
+        """Different apps can expose the same capability (a bundle app and its base app). Candidates whose tool
+        embeddings are near-identical (cosine >= DUP_COS) are one choice; the one from the app with fewer tools
+        (the more specific one) is kept, at the better of the two scores."""
+        cat = self.index.cat
+        head = ranked[:8]
+        if len(head) < 2:
+            return ranked
+        ids = [cat.name_idx[n] for n, _ in head]
+        E = cat.emb_rows(ids)
+        sim = E @ E.T
+        keep, drop = [], set()
+        for i in range(len(head)):
+            if i in drop:
+                continue
+            best = i
+            for j in range(i + 1, len(head)):
+                if j in drop or cat.app_of[ids[i]] == cat.app_of[ids[j]] or sim[i, j] < DUP_COS:
+                    continue
+                drop.add(j)
+                if len(cat.app_tools[cat.app_of[ids[j]]]) < len(cat.app_tools[cat.app_of[ids[best]]]):
+                    best = j
+            keep.append((head[best][0], head[i][1]))
+        return keep + ranked[8:]
 
     # ------------------------------------------------------------------ arguments
     def extract(self, text, tool, timer, only=None):
@@ -505,8 +637,12 @@ class Agent:
             elif isinstance(v, str) and v:
                 vals[k], conf[k] = v, 1.0
         # an app name ("gmail", "slack") is never an argument value
-        alias = {a for al in APP_ALIASES.values() for a in al}
+        alias = set(self.resolver.alias)
         vals = {k: v for k, v in vals.items() if not (isinstance(v, str) and v.lower().strip() in alias)}
+        vals = {k: v for k, v in vals.items() if not (isinstance(v, str) and v.lower().strip(" .,") in STOPVALUES)}
+        for k in [k for k in vals if PEOPLE_PARAM.search(k) and NOT_RECIPIENT.search(k) and not (k in {p["name"] for p in params if p["required"]})
+                  and not (isinstance(vals[k], str) and EMAIL_RE.search(vals[k]))]:
+            del vals[k]          # "from"/"sender" fields are never a person the user names as a recipient
         # pattern entities GLiNER2 tends to miss: #channels, emails, known contacts in memory
         tags = re.findall(r"#([\w-]+)", text)
         for p in params:
@@ -514,7 +650,8 @@ class Agent:
                 continue
             if tags and re.search(r"channel", p["name"], re.I):
                 vals[p["name"]], conf[p["name"]] = tags[-1], 0.9
-            elif p["required"] and PEOPLE_PARAM.search(p["name"]) and not TEXT_PARAM.search(p["name"]):
+            elif (p["required"] or PRIMARY_PERSON.search(p["name"])) and PEOPLE_PARAM.search(p["name"]) \
+                    and not TEXT_PARAM.search(p["name"]) and not NOT_RECIPIENT.search(p["name"]):
                 found = EMAIL_RE.findall(text) or [w for w in re.findall(r"[A-Za-z]+", text)
                                                    if w.lower() in self.memory.data["contacts"]]
                 if found:
@@ -653,7 +790,8 @@ class Agent:
                 v = s["args"].get(p["name"])
                 isref = isinstance(v, str) and REF_RE.fullmatch(v.strip()) is not None
                 isref = isref or (isinstance(v, str) and re.search(r"\b(link|url)\b", v, re.I) is not None)
-                if (p["required"] and v in (None, "", [])) or isref:
+                optional_body = (not p["required"]) and v in (None, "", []) and TEXT_PARAM.search(p["name"]) is not None
+                if (p["required"] and v in (None, "", [])) or isref or optional_body:
                     cands.append(p)
             if not cands:
                 if s.get("loop"):
@@ -689,6 +827,9 @@ class Agent:
 
     # ------------------------------------------------------------------ build a task from a request
     def build_task(self, text, timer):
+        t0 = time.perf_counter()
+        self._unknown = self.unknown_apps(text)
+        timer["app_check"] = (time.perf_counter() - t0) * 1000
         segs = self.split(text, timer)
         steps = []
         for i, sg in enumerate(segs):
@@ -697,6 +838,8 @@ class Agent:
             ch = self.choose_tool(sg["text"], timer)
             s["ranked"], s["apps"] = ch["ranked"], ch["apps"]
             s["tool"], s["tie"] = ch["tool"], ch["tie"]
+            if ch.get("unavailable"):
+                s["unavailable"] = ch["unavailable"]
             if s["tool"]:
                 self.fill_args(s, sg["text"], timer)
             steps.append(s)
@@ -737,6 +880,8 @@ class Agent:
         for s in task["steps"]:
             if s["status"] in ("done", "skipped"):
                 continue
+            if s.get("unavailable") or (not s["tool"] and s.get("unavailable") is not None):
+                return self._unavailable_pending(task)
             if not s["tool"]:
                 return {"kind": "no_tool", "step": s["id"]}
             if s.get("tie"):
@@ -751,11 +896,25 @@ class Agent:
                     continue
                 if p["required"] and s["args"].get(p["name"]) in (None, "", []):
                     return {"kind": "value", "step": s["id"], "param": p["name"], "desc": p["desc"]}
-        needs = [s for s in task["steps"] if s["status"] != "done" and tool_kind(s["tool"], self.index.by_name[s["tool"]]["app"]) == "write"]
-        if len(task["steps"]) > 1 or needs:
-            return {"kind": "approve", "risky": [s["id"] for s in task["steps"] if self.index.by_name[s["tool"]]["risky"]],
+        live = [s for s in task["steps"] if s["status"] != "skipped"]
+        needs = [s for s in live if s["status"] != "done" and tool_kind(self.index.by_name[s["tool"]]) == "write"]
+        if len(live) > 1 or needs:
+            return {"kind": "approve", "risky": [s["id"] for s in live if self.index.by_name[s["tool"]]["risky"]],
                     "writes": [s["id"] for s in needs]}
         return None
+
+    def _unavailable_pending(self, task):
+        """Steps naming an app the catalogue lacks, and which other steps can still run without them."""
+        bad = {s["id"] for s in task["steps"] if s.get("unavailable") and s["status"] not in ("done", "skipped")}
+        blocked = set(bad)
+        changed = True
+        while changed:                    # steps that need the output of an unavailable step cannot run either
+            changed = False
+            for s in task["steps"]:
+                if s["id"] not in blocked and set(s.get("deps") or []) & blocked and s["status"] not in ("done", "skipped"):
+                    blocked.add(s["id"]); changed = True
+        rest = [s["id"] for s in task["steps"] if s["id"] not in blocked and s["status"] not in ("done", "skipped")]
+        return {"kind": "unavailable", "step": sorted(bad)[0], "bad": sorted(bad), "blocked": sorted(blocked), "rest": rest}
 
     # ------------------------------------------------------------------ execute (DRY RUN)
     def simulate(self, s, outputs):
@@ -781,14 +940,14 @@ class Agent:
             hid = _hid(name, json.dumps(args, sort_keys=True))
             title = next((str(args[k]) for k in ("name", "title", "summary", "subject", "q", "query") if args.get(k)), "item")
             app = tool["app"]
-            if toks & READ_VERBS:
+            if tool.get("cls") == "read" or toks & READ_VERBS:
                 items = [{"id": f"{app[:3]}_{_hid(hid, i)}", "name": f"{title} ({i + 1})",
                           "url": f"https://{app}.example/sim/{_hid(hid, i)}"} for i in range(3)]
                 res = {"items": items, "count": 3, **items[0], "content": f"Simulated content of {title}"}
             elif toks & {"SEND", "REPLY", "FORWARD", "POST", "CREATION"}:
                 res = {"id": f"msg_{hid}", "message_id": f"msg_{hid}", "status": "sent (simulated)",
                        "url": f"https://{app}.example/sim/msg_{hid}"}
-            elif toks & {"DELETE", "TRASH", "ARCHIVE", "REMOVE"}:
+            elif tool.get("cls") == "delete" or toks & {"DELETE", "TRASH", "ARCHIVE", "REMOVE"}:
                 res = {"id": next((str(v) for k, v in args.items() if "id" in k.lower()), hid), "deleted": True}
             else:
                 res = {"id": f"{app[:3]}_{hid}", "name": title, "url": f"https://{app}.example/sim/{hid}",
@@ -808,7 +967,7 @@ class Agent:
         outputs = {s["id"]: s["result"] for s in task["steps"] if s.get("result")}
         for sid in task["order"]:
             s = next(x for x in task["steps"] if x["id"] == sid)
-            if s["status"] == "done":
+            if s["status"] in ("done", "skipped"):
                 continue
             args, res = self.simulate(s, outputs)
             if s.get("cond"):
@@ -835,6 +994,9 @@ class Agent:
         if task["status"] == "done":
             lines = []
             for s in steps:
+                if s["status"] == "skipped":
+                    lines.append(f"⏭️ skipped “{s['text']}” ({'app not in catalogue' if s.get('unavailable') else 'needed the skipped step'})")
+                    continue
                 r = s["result"]
                 extra = r.get("url") or r.get("status") or (f"{r.get('count')} results" if "count" in r else "")
                 fa = ", ".join(f"{k}={json.dumps(v)[:60]}" for k, v in (s.get("final_args") or {}).items())
@@ -846,6 +1008,18 @@ class Agent:
         if pend is None:
             return "Ready."
         k = pend["kind"]
+        if k == "unavailable":
+            n = len(self.catalog.apps)
+            miss = ", ".join(f"**{u}**" for s in steps for u in (s.get("unavailable") or []) if s["id"] in pend["bad"])
+            first = next(x for x in steps if x["id"] == pend["step"])
+            msg = (f"I can't do {'that' if len(steps) == 1 else 'step ' + pend['step'][1:]} (“{first['text']}”): {miss} isn't in my tool "
+                   f"catalogue ({n:,} apps), so I won't substitute a tool from a different app.")
+            if pend["rest"]:
+                rest = "; ".join(f"{x['id'][1:]}. “{x['text']}”" for x in steps if x["id"] in pend["rest"])
+                msg += f" I can still do the rest: {rest}. Say **yes** (or press the button) to continue with just those, or cancel."
+            else:
+                msg += " There is nothing else in this request I can do. You can add that app's tools in `data/custom_tools.json`."
+            return msg
         if k == "no_tool":
             s = next(x for x in steps if x["id"] == pend["step"])
             return f"I don't have a connected tool that can do “{s['text']}”."
@@ -874,7 +1048,7 @@ class Agent:
             p = t.get("pending") or {}
             if p.get("kind") in ("value", "contact", "choice"):
                 allowed |= {"answer"}
-            if p.get("kind") in ("approve", "choice"):
+            if p.get("kind") in ("approve", "choice") or (p.get("kind") == "unavailable" and p.get("rest")):
                 allowed |= {"yes"}
         return allowed
 
@@ -894,7 +1068,7 @@ class Agent:
         if turn == "new_request" and "answer" in allowed:
             # while a question is open, only treat the reply as a NEW request if it clearly retrieves a tool itself
             r = self.rank(text, detect_apps(text) or None)
-            if not r or r[0][1] < SPLIT_THRESHOLD + 4:
+            if not r or r[0][1] < SPLIT_THRESHOLD + 10:
                 turn = "answer"
         timer["turn_type"] = (time.perf_counter() - t0) * 1000
         dbg["turn_type"] = turn
@@ -911,7 +1085,9 @@ class Agent:
         """Button actions from the UI: approve / cancel / choose."""
         timer, dbg = {}, {"input": f"[{action}{'' if idx is None else ' ' + str(idx + 1)}]", "turn_type": "button"}
         T = time.perf_counter()
-        if action == "approve":
+        if action == "skip":
+            reply = self.approve(typed=False, timer=timer)
+        elif action == "approve":
             reply = self.approve(typed=False, timer=timer)
         elif action == "cancel":
             reply = self.cancel()
@@ -975,14 +1151,23 @@ class Agent:
         p = t["pending"]
         if p["kind"] == "choice":
             return "Please pick one of the options."
+        if p["kind"] == "unavailable":
+            return self.skip_unavailable(timer) if p["rest"] else self.reply_for(t, p)
         if p["kind"] != "approve":
             return self.reply_for(t, p)
-        if typed and (p["risky"] or p["writes"]):
+        if typed and p["kind"] == "approve" and (p["risky"] or p["writes"]):
             # safety: a typed "yes" is classified by a model and can be wrong; writes need the explicit button
             return "This plan changes something, so please press the **Approve** button to run it (dry run)."
         self.execute(t, timer)
         t["pending"] = None
         return self.reply_for(t, None)
+
+    def skip_unavailable(self, timer):
+        t = self.active
+        for s in t["steps"]:
+            if s["id"] in t["pending"]["blocked"]:
+                s["status"] = "skipped"
+        return self._advance(t, timer)
 
     def cancel(self):
         t = self.active

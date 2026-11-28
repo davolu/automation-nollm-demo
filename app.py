@@ -99,7 +99,7 @@ with st.sidebar:
                     "- rank_bm25 (Apache)\n- cross-encoder/ms-marco-MiniLM-L6-v2 (Apache; MS MARCO data is non-commercial)\n"
                     "- fastino/gliner2-base-v1 (Apache) argument extraction\n- Recognizers-Text (MIT) / dateparser (BSD)\n"
                     "- networkx (BSD) plan DAG")
-        st.caption(f"{len(A.catalog)} Composio-style tools loaded.")
+        st.caption(f"{A.catalog.n:,} Composio tools from {len(A.catalog.apps):,} apps loaded (plus any in data/custom_tools.json).")
 
 st.title("Automation chat (no LLM)")
 st.caption("Public dry-run demo. Try: “create a google doc titled Notes and email the link to joe with gmail” · "
@@ -124,6 +124,14 @@ if t and t["status"] == "open" and t.get("pending"):
             c1, c2 = st.columns(2)
             if c1.button("✅ Approve (simulate)", type="primary", use_container_width=True):
                 A.act("approve"); st.rerun()
+            if c2.button("✖ Cancel", use_container_width=True):
+                A.act("cancel"); st.rerun()
+    elif p["kind"] == "unavailable":
+        with st.container(border=True):
+            st.markdown("**An app in your request isn't in my catalogue.**")
+            c1, c2 = st.columns(2)
+            if p.get("rest") and c1.button("▶ Continue with the steps I can do", type="primary", use_container_width=True):
+                A.act("skip"); st.rerun()
             if c2.button("✖ Cancel", use_container_width=True):
                 A.act("cancel"); st.rerun()
     elif p["kind"] == "choice":
