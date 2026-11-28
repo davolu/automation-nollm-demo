@@ -47,7 +47,7 @@ class LazyTools:
 
     def _shard(self, slug):
         if slug not in self.shards:
-            if len(self.shards) > 64:
+            if len(self.shards) > 6:          # a shard is a whole app's tools with descriptions (up to tens of MB decoded)
                 self.shards.clear()
             p = FULL / "shards" / f"{slug}.json.gz"
             rows = json.loads(gzip.open(p, "rt").read()) if p.exists() else []
@@ -57,6 +57,8 @@ class LazyTools:
     def get(self, name, default=None):
         if name in self.cache:
             return self.cache[name]
+        if len(self.cache) > 600:
+            self.cache.clear()
         i = self.cat.name_idx.get(name)
         if i is None:
             return default

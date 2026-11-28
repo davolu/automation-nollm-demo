@@ -1171,11 +1171,24 @@ class Agent:
         dbg["turn_scores"] = [(k, round(v, 2)) for k, v in ranked[:4]]
         dbg["allowed"] = sorted(allowed)
         reply = self._dispatch(turn, text, timer, dbg)
+        self._housekeeping()
         timer["total"] = (time.perf_counter() - T) * 1000
         self._snapshot(dbg, timer)
         self.history.append(("user", raw, None))
         self.history.append(("assistant", reply, dbg))
         return reply, dbg
+
+    def _housekeeping(self):
+        """Keep a long session small: bounded per-session caches and history, freed heap pages returned to the OS."""
+        for cache in (self._rank_cache, self.__dict__.get("_adj_cache")):
+            if cache is not None and len(cache) > 300:
+                cache.clear()
+        if len(self.tasks) > 20:
+            del self.tasks[:len(self.tasks) - 20]
+        if len(self.history) > 120:
+            del self.history[:len(self.history) - 120]
+        self._n_req = getattr(self, "_n_req", 0) + 1
+        models.trim_memory(collect=self._n_req % 5 == 0)
 
     def act(self, action, idx=None, arg=None):
         """Button actions from the UI: approve / cancel / choose."""
@@ -1197,6 +1210,7 @@ class Agent:
             reply = self.wf_add(arg, timer)
         else:
             reply = self.choose(idx, timer)
+        self._housekeeping()
         timer["total"] = (time.perf_counter() - T) * 1000
         self._snapshot(dbg, timer)
         label = {"approve": "✅ Approve", "cancel": "✖ Cancel", "run": "▶ Run (dry run)", "wf_accept": "✅ Use this plan",
