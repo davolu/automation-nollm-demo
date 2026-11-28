@@ -36,6 +36,8 @@ def _new_agent():
 
 if "agent" not in st.session_state:
     st.session_state.agent = _new_agent()
+if not hasattr(st.session_state.agent, "cards"):       # a session created by an older build (hot reload): start a fresh agent
+    st.session_state.agent = _new_agent()
 A = st.session_state.agent
 
 # Interface: classic chat (default, unchanged) or the step-card preview (?ui=cards or the sidebar toggle)
