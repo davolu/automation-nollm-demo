@@ -24,7 +24,7 @@ The first page load downloads/loads the models (about 8 s), after which they sta
 |---|---|---|
 | autocorrect | symspellpy word lookup, with a domain dictionary built from the tool catalog. Protected: quotes, emails, URLs, IDs/digits, capitalised names, memory names. Rare real words next to a far more common domain word are fixed ("wether" → "weather"). | MIT |
 | turn type | k-NN over bge-small embeddings of labelled example turns (`data/turn_examples.json`), scored by the per-class mean of the 2 nearest examples and masked by dialogue state (e.g. "answer" only when a question is open). Classes: new_request / edit / answer / yes / no / cancel / remember. | MIT |
-| split | Candidate cuts at connectives (then, and, after that, ";", "."); a cut is **kept only if both sides independently retrieve a tool with a confident score**. `if X, Y` becomes a conditional step, `for each X, Y` a loop. | — |
+| split | Candidate cuts at connectives (then, and, after that, ";", ".") **and wherever a new action verb starts** (spaCy `en_core_web_sm` dependency parse, MIT, ~12 MB, ~5 ms: the ROOT verb and every VERB conjunct of an action verb; quoted text is masked first, so verbs inside a payload never cut). A cut is **kept only if both sides independently retrieve a tool with a confident score**. Each clause is ranked with the apps it names (an app named only as the owner of an object, "the YouTube link", does not restrict the clause that posts it to Slack). Without spaCy the engine falls back to "a comma followed by a verb". `if X, Y` becomes a conditional step, `for each X, Y` a loop. | — |
 | retrieve | **Two stages.** (1) App shortlist: if the request names an app (app names/aliases come from the catalogue metadata: slug, display name, URL), candidates are restricted to exactly those apps; otherwise the 30 best apps by best-tool similarity + app-description similarity. (2) Inside the shortlist: BM25 (sparse matrix built offline) + `BAAI/bge-small-en-v1.5` (int8 embeddings of "App: action words. Title." precomputed offline) fused by reciprocal-rank fusion, top 32. | MIT / Apache |
 | rerank | `cross-encoder/ms-marco-MiniLM-L6-v2` on "how do I …?" queries, fused as `CE + 50 × bge cosine − action-class penalty`. Near-duplicate tools in different apps (cosine ≥ 0.93, e.g. bundle/`_mcp` variants) are collapsed to the app with fewer tools. Below a calibrated threshold the reply is "no tool"; a close top-2 makes it ask which one (buttons); your pick is saved as an app preference. | Apache (see caveat) |
 | extract | `fastino/gliner2-base-v1` structured extraction, using each parameter's name + description as the field and the tool action as the structure name. Fallbacks: quoted text → message body, `#tag` → channel, known contacts/emails → required recipient. App names are never values. | Apache |
@@ -124,6 +124,17 @@ Ranking also changed (both UIs): a candidate tool that needs an input nothing ca
 the request, a create tool with no declared inputs, a required existing-resource id) is penalised, and one that can consume what an earlier step makes
 is rewarded. Code: `cards.py` (logic, no Streamlit), `cards_ui.py` (drawing), `enrich_shards.py` (adds enum/default/example/min/max/format to the
 shards from the raw catalogue; run once after `build_catalog.py`), `tests_cards.py` (23 logic checks).
+
+## Vague requests -> a proposed workflow (cards UI)
+"an agent that can create videos, characters … and edit videos with prompts" is a description, not a task. When the sentence describes a capability
+("an agent/app/bot/workflow that can …", "I want a system that …") **and** the normal path would answer no-tool or low confidence (a step scores below 35, the 25th
+percentile of the test steps), the cards UI replies "That sounds like a workflow to set up. Here is a plan:" with step cards: the body is cut into capability
+clauses (commas / and / can also …), verb-less clauses inherit the previous verb ("create videos, characters" → "create characters"), specification clauses ("it will
+be 3-5 minutes long") become notes, each clause is ranked with the normal engine, steps are ordered by data flow (what makes X goes before what needs or edits X),
+clauses nothing fits are listed as left out. Buttons: **Use this plan** (→ the normal cards), **Edit** (swap / remove / add a step), **Cancel**. Behind the
+**💡 Suggest a workflow for vague requests** toggle (default on; `NOLLM_WORKFLOW=0` turns the default off). Requests that already resolve confidently never reach this code.
+The no-tool reply now talks about the whole request (never a split fragment) and shows an example. Code: `workflow.py`, `Agent.propose_workflow`, `cards_ui.render_workflow`;
+tests: `tests_workflow.py`.
 
 ## Known failures / limits
 - **Look-alike tools remain the weakest link.** With 112k tools, many apps have near-twins ("send email" vs "send draft", Trello search vs get cards). Ties ask you to choose; sometimes the right tool is not among the options. Fine-tuning a cross-encoder on tool data with hard negatives is the real fix.

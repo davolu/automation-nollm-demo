@@ -27,6 +27,7 @@ import models
 import catalog as catmod
 import apps as appsmod
 import cards as cardsmod
+import workflow as wfmod
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
@@ -42,6 +43,9 @@ RERANK_QUERY = "how do I {}?"  # ms-marco was trained on questions; phrasing com
 TIE_MARGIN_CROSS_APP = 2.5   # top-2 from different apps closer than this -> ask which app
 TIE_MARGIN_SAME_APP = 0.6    # top-2 from same app closer than this -> ask which action
 EXTRACT_THRESHOLD = 0.45
+WORKFLOW_DEFAULT = os.environ.get("NOLLM_WORKFLOW", "1") != "0"   # propose a workflow for vague capability requests (only where the engine would say "no tool"/low confidence)
+WF_LOW_CONF = 35.0           # a capability request whose weakest step scores below this counts as low confidence (= 25th percentile of the top scores on the blind+heldout+new test steps)
+WF_MIN_STEPS = 2             # a proposal needs at least this many steps that map to a tool
 
 READ_VERBS = {"GET", "LIST", "SEARCH", "FIND", "FETCH", "RETRIEVE", "RECENT", "DESCRIBE", "VIEW", "READ", "QUERY",
               "LOOKUP"}
@@ -59,7 +63,7 @@ PEOPLE_PARAM = re.compile(r"(email|recipient|^cc$|^bcc$|attendee|invitee|^to$|as
 TIME_PARAM = re.compile(r"(time|date|datetime|start|end|due|post_at|_at$|when|deadline)", re.I)
 TEXT_PARAM = re.compile(r"(body|text|message|content|markdown|comment|description|additional)", re.I)
 REF_RE = re.compile(r"\b(it|its|them|those|these|the (?:link|url|file|doc|document|folder|page|meeting|event|result|"
-                    r"results|issue|board|card|id|invoice|channel|repo|sheet|spreadsheet|post|message|email))\b", re.I)
+                    r"results|issue|board|card|id|invoice|channel|repo|sheet|spreadsheet|post|message|email)|the (?:[\w-]+ )?(?:link|url))\b", re.I)
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 URL_RE = re.compile(r"https?://\S+")
 QUOTE_RE = re.compile(r"(['\"“‘])(.+?)(['\"”’])")
@@ -331,6 +335,14 @@ def _app_entities(text):
     return _APP_ENT_CACHE[text]
 
 
+def detect_target_apps(text):
+    """Apps the user wants the action to happen in (an app that only describes an object, "the YouTube link", is not one of them)."""
+    if "resolver" not in _SHARED:
+        return set()
+    t = intent_text(text)
+    return _SHARED["resolver"].detect_target(t, verify=lambda alias: alias in _app_entities(t))
+
+
 def detect_apps(text):
     """Slugs of the apps the user named (derived from catalogue metadata, see apps.py)."""
     if "resolver" not in _SHARED:
@@ -375,6 +387,9 @@ class TurnClassifier:
 
 
 # ----------------------------------------------------------------------------- agent
+COMMA_VERB_RE = re.compile(r",\s+([A-Za-z']+)\b")
+LEAD_WORDS = {"then", "also", "next", "finally", "afterwards", "after", "that", "and", "plus", "and,", "so"}
+COMMA_NOT_VERBS = {"also", "then", "and", "or", "but", "please", "so", "because", "which", "that", "who"}
 CONNECTIVES = [
     (re.compile(r"\s*[.;]\s+(?:and\s+)?(?:after that|afterwards|then|next|also|finally)?,?\s*", re.I), "seq"),
     (re.compile(r",?\s+(?:and\s+)?then\s+", re.I), "seq"),
@@ -433,6 +448,7 @@ class Agent:
         self.memory = Memory(memory_path or os.environ.get("NOLLM_MEMORY") or _fresh_memory_path())
         self.resolver = shared["resolver"]
         self.ac = AutoCorrect(self.catalog, self.memory, self.resolver)
+        self.workflow = WORKFLOW_DEFAULT   # vague capability request -> proposed workflow (cards UI only)
         self.cards = False        # step-card UI mode: no one-by-one questions, forms are built from the tool schemas
         self.rev = 0              # bumped whenever the engine (not the user's widgets) changes a task
         self.tasks = []           # list of task dicts; last one is "active"
@@ -460,6 +476,32 @@ class Agent:
         return self._rank_cache[key]
 
     # ------------------------------------------------------------------ splitting
+    def action_cuts(self, text, protected):
+        """Character spans (connector words/commas between two actions) where a new action clause begins. spaCy's dependency parse gives the
+        action verbs: the ROOT verb and every VERB that is a conjunct of an action verb. Quoted text is masked first (its verbs are payload).
+        Without spaCy: a comma followed by a seed verb."""
+        nlp = models.get().get("nlp")
+        if nlp is None:
+            return [(m.start(), m.end() - len(m.group(1))) for m in COMMA_VERB_RE.finditer(text)
+                    if request_class(m.group(1)) is not None and m.group(1).lower() not in COMMA_NOT_VERBS]
+        masked = list(text)
+        for a, b in protected:
+            masked[a:b] = "Q" * (b - a)
+        doc = nlp("".join(masked))
+        heads = []
+        for tk in doc:
+            if tk.pos_ in ("VERB",) and ((tk.dep_ == "ROOT") or (tk.dep_ == "conj" and tk.head in heads)):
+                heads.append(tk)
+        cuts = []
+        for h in heads[1:]:
+            k = h.i
+            while k > 0 and (doc[k - 1].dep_ in ("cc", "punct") or doc[k - 1].lower_ in LEAD_WORDS) and doc[k - 1].head.i != h.i + 1000:
+                k -= 1
+            if k == h.i:
+                continue                                  # no connector at all between the two actions ("create doc share it"): leave it to the safety net
+            cuts.append((doc[k].idx, h.idx))
+        return cuts
+
     def split(self, text, timer):
         t0 = time.perf_counter()
         protected = [m.span() for m in QUOTE_RE.finditer(text)]
@@ -471,6 +513,10 @@ class Agent:
                 if any(not (m.end() <= c[0] or m.start() >= c[1]) for c in cuts):
                     continue
                 cuts.append((m.start(), m.end(), typ))
+        for a0, b0 in self.action_cuts(text, protected):     # a new action verb (grammar parse) starts a new clause: "…, generate a video of …, upload it to …"
+            if any(a <= a0 < b for a, b in protected) or any(not (b0 <= c[0] or a0 >= c[1]) for c in cuts):
+                continue
+            cuts.append((a0, b0, "and"))
         cuts.sort()
         accepted = []
 
@@ -482,7 +528,7 @@ class Agent:
             body = inner.group(2) if inner else s
             if any(u.lower() in body.lower() for u in getattr(self, "_unknown", [])):
                 return True               # a step that names an app we do not have is still a step (answered later)
-            r = self.rank(body, detect_apps(body) or None)
+            r = self.rank(body, detect_target_apps(body) or None)
             return r and r[0][1] >= SPLIT_THRESHOLD
 
         start = 0
@@ -549,9 +595,9 @@ class Agent:
         return out
 
     # ------------------------------------------------------------------ choose tool
-    def choose_tool(self, text, timer, restrict_apps=None, prior=None):
+    def choose_tool(self, text, timer, restrict_apps=None, prior=None, prior_apps=None):
         t0 = time.perf_counter()
-        apps = restrict_apps or detect_apps(text) or None
+        apps = restrict_apps or detect_target_apps(text) or None
         unk = [u for u in getattr(self, "_unknown", []) if u.lower() in text.lower()]
         if unk and not restrict_apps:
             # the user names an app the catalogue does not have: never borrow a tool from another app
@@ -567,7 +613,7 @@ class Agent:
         top = ranked[:5]
         if len(top) > 1:
             # prefer tools whose required inputs can actually be supplied (and that can consume an earlier step's output)
-            adj = [(n, sc + cardsmod.rank_adjust(self, n, text, prior or set())) for n, sc in top]
+            adj = [(n, sc + cardsmod.rank_adjust(self, n, text, prior or set(), prior_apps or set())) for n, sc in top]
             top = sorted(adj, key=lambda x: -x[1])
         res = {"ranked": top, "apps": sorted(apps or []), "tool": None, "tie": None}
         if not top or top[0][1] < (NONE_THRESHOLD_APP if apps else NONE_THRESHOLD):
@@ -845,11 +891,12 @@ class Agent:
         for i, sg in enumerate(segs):
             s = {"id": f"s{i + 1}", "text": sg["text"], "cond": sg["cond"], "loop": sg["loop"], "link": sg["link"],
                  "args": {}, "arg_src": {}, "conf": {}, "status": "planned"}
-            prior = set()
+            prior, prior_apps = set(), set()
             for q in steps:
                 if q.get("tool"):
                     prior |= cardsmod.entity_tokens(self.index.by_name[q["tool"]])
-            ch = self.choose_tool(sg["text"], timer, prior=prior)
+                    prior_apps.add(self.index.by_name[q["tool"]]["app"])
+            ch = self.choose_tool(sg["text"], timer, prior=prior, prior_apps=prior_apps)
             s["ranked"], s["apps"] = ch["ranked"], ch["apps"]
             s["tool"], s["tie"] = ch["tool"], ch["tie"]
             if ch.get("unavailable"):
@@ -1045,8 +1092,28 @@ class Agent:
                 msg += " There is nothing else in this request I can do. You can add that app's tools in `data/custom_tools.json`."
             return msg
         if k == "no_tool":
-            s = next(x for x in steps if x["id"] == pend["step"])
-            return f"I don't have a connected tool that can do “{s['text']}”."
+            have = [x for x in steps if x["tool"]]
+            ex = ("I can run things like “post 'deploy done' in #eng on slack” or “create a google doc titled Notes, then email the link to joe”. "
+                  "If you're describing something to set up rather than do right now, try the step-card interface (?ui=cards).")
+            if have:
+                return (f"I found tools for {len(have)} of the {len(steps)} parts of your request, but nothing in my catalogue fits the rest, "
+                        f"so I haven't started anything. {ex}")
+            req = task["request"] if len(task["request"]) <= 160 else task["request"][:157].rstrip() + "…"
+            return f"I don't have a connected tool that fits your request (“{req}”). {ex}"
+        if k == "workflow":
+            w = task["wf"]
+            lines = []
+            for i, s in enumerate(steps):
+                tl = self.index.by_name[s["tool"]]
+                lines.append(f"{i + 1}. **{tl.get('title') or tl['name']}** ({tl['app']}), for “{s['text']}”")
+            msg = "That sounds like a workflow to set up. Here is a plan:\n" + "\n".join(lines)
+            if w["dropped"]:
+                msg += "\n\nLeft out, because no tool in my catalogue fits: " + "; ".join(f"“{d}”" for d in w["dropped"]) + "."
+            if w["notes"]:
+                msg += "\n\nNot turned into steps (a detail, or something I couldn't match to a tool): " + "; ".join(f"“{d}”" for d in w["notes"]) + "."
+            if w["inputs"]:
+                msg += "\n\nYou'll supply: " + ", ".join(w["inputs"]) + "."
+            return msg + "\n\nPress **Use this plan** to fill in each step, or **Edit** to swap, remove or add steps."
         if k == "choice":
             a, b = pend["options"]
             return f"Do you mean **{a}** or **{b}**? (pick one)"
@@ -1077,7 +1144,7 @@ class Agent:
             p = t.get("pending") or {}
             if p.get("kind") in ("value", "contact", "choice"):
                 allowed |= {"answer"}
-            if p.get("kind") in ("approve", "choice") or (p.get("kind") == "unavailable" and p.get("rest")):
+            if p.get("kind") in ("approve", "choice", "workflow") or (p.get("kind") == "unavailable" and p.get("rest")):
                 allowed |= {"yes"}
         return allowed
 
@@ -1110,7 +1177,7 @@ class Agent:
         self.history.append(("assistant", reply, dbg))
         return reply, dbg
 
-    def act(self, action, idx=None):
+    def act(self, action, idx=None, arg=None):
         """Button actions from the UI: approve / cancel / choose."""
         timer, dbg = {}, {"input": f"[{action}{'' if idx is None else ' ' + str(idx + 1)}]", "turn_type": "button"}
         T = time.perf_counter()
@@ -1122,11 +1189,18 @@ class Agent:
             reply = self.cancel()
         elif action == "run":
             reply = self.run_cards(timer)
+        elif action == "wf_accept":
+            reply = self.wf_accept(timer)
+        elif action == "wf_remove":
+            reply = self.wf_remove(idx, timer)
+        elif action == "wf_add":
+            reply = self.wf_add(arg, timer)
         else:
             reply = self.choose(idx, timer)
         timer["total"] = (time.perf_counter() - T) * 1000
         self._snapshot(dbg, timer)
-        label = {"approve": "✅ Approve", "cancel": "✖ Cancel", "run": "▶ Run (dry run)"}.get(action, f"Picked option {0 if idx is None else idx + 1}")
+        label = {"approve": "✅ Approve", "cancel": "✖ Cancel", "run": "▶ Run (dry run)", "wf_accept": "✅ Use this plan",
+                 "wf_remove": "✖ Removed a step", "wf_add": f"➕ Add a step: {arg}"}.get(action, f"Picked option {0 if idx is None else idx + 1}")
         self.history.append(("user", label, None))
         self.history.append(("assistant", reply, dbg))
         return reply, dbg
@@ -1145,6 +1219,9 @@ class Agent:
         if self.cards and task["status"] == "open":
             self.rev += 1
             cardsmod.prepare(self, task)
+        if task.get("wf") and not task["wf"]["accepted"] and task["status"] == "open":
+            task["pending"] = {"kind": "workflow"}          # a proposal: nothing is asked or run until the user takes the plan
+            return self.reply_for(task, task["pending"])
         task["pending"] = self.gate(task)
         if task["pending"] is None and task["status"] == "open":
             self.execute(task, timer)
@@ -1174,8 +1251,109 @@ class Agent:
         text2, subs = self.memory.substitute(text)
         dbg["memory_substitutions"] = subs
         task = self.build_task(text2, timer)
+        if self.cards and self.workflow:
+            wf = self.propose_workflow(text2, task, timer)
+            if wf:
+                dbg["workflow"] = {"clauses": [s["text"] for s in wf["steps"]], "dropped": wf["wf"]["dropped"], "notes": wf["wf"]["notes"]}
+                task = wf
         self.tasks.append(task)
         return self._advance(task, timer)
+
+    # ------------------------------------------------------------------ vague request -> proposed workflow
+    def propose_workflow(self, text, task, timer):
+        """Only called with the task the normal path just built. Returns a replacement workflow task, or None (= keep the normal answer)
+        unless the sentence describes a capability/goal AND the normal answer would be "no tool" or low confidence."""
+        cap = wfmod.split_capability(text)
+        if not cap:
+            return None
+        steps = task["steps"]
+        if any(s.get("unavailable") for s in steps):
+            return None
+        weak = [s for s in steps if not s["tool"]] + [s for s in steps if s["tool"] and s.get("ranked") and s["ranked"][0][1] < WF_LOW_CONF]
+        if not weak:
+            return None
+        kind, subject, body = cap
+
+        def first_verb(x):
+            return next((w for w in re.findall(r"[a-z']+", x.lower()) if request_class(w)), None)
+
+        cl, notes = wfmod.clauses(body, lambda x: request_class(x) is not None, first_verb)
+        items, dropped = [], []
+        for c in cl:
+            best = None
+            for q in dict.fromkeys([c] + ([f"{c} {subject}"] if subject else [])):
+                ch = self.choose_tool(q, timer)
+                if ch.get("unavailable") or not ch["tool"]:
+                    continue
+                sc = ch["ranked"][0][1]
+                if best is None or sc > best[0]:
+                    best = (sc, ch)
+            if best is None:
+                dropped.append(c)
+                continue
+            ch = best[1]
+            if any(it["tool"] == ch["tool"] for it in items):
+                continue
+            items.append({"clause": c, "tool": ch["tool"], "ch": ch})
+        if len(items) < WF_MIN_STEPS:
+            return None
+        items = wfmod.order_steps(self, items)
+        new = []
+        for i, it in enumerate(items):
+            ch = it["ch"]
+            s = {"id": f"s{i + 1}", "text": it["clause"], "cond": None, "loop": None, "link": "then", "args": {}, "arg_src": {}, "conf": {},
+                 "status": "planned", "ranked": ch["ranked"], "apps": ch["apps"], "tool": it["tool"], "tie": None, "ft_done": True}
+            self.fill_args(s, it["clause"], timer)
+            new.append(s)
+        wf = {"task": task["id"], "accepted": False, "dropped": dropped, "notes": notes, "subject": subject,
+              "inputs": sorted({w for it in items for w in wfmod.inputs_named(it["clause"]) if not any(
+                  w.split()[0] in cardsmod.entity_tokens(self.index.by_name[o["tool"]]) for o in items)})}
+        out = {"id": _hid(text, time.time()), "request": text, "steps": new, "status": "open", "pending": None, "wf": wf}
+        self.rewire(out, timer)
+        return out
+
+    def wf_accept(self, timer=None):
+        timer = timer if timer is not None else {}
+        t = self.active
+        if not t or not t.get("wf") or t["wf"]["accepted"] or t["status"] != "open":
+            return "There's no workflow plan waiting."
+        t["wf"]["accepted"] = True
+        r = self._advance(t, timer)
+        return "Plan accepted. " + r
+
+    def wf_remove(self, idx, timer=None):
+        timer = timer if timer is not None else {}
+        t = self.active
+        if not t or not t.get("wf") or t["wf"]["accepted"] or not (0 <= idx < len(t["steps"])):
+            return "There's no workflow plan to edit."
+        gone = t["steps"].pop(idx)
+        t["wf"]["dropped"].append(gone["text"])
+        if not t["steps"]:
+            t["status"], t["pending"] = "cancelled", None
+            return "Okay, the plan is empty so I cancelled it."
+        for s in t["steps"]:
+            s["args"] = {k: v for k, v in s["args"].items() if not (isinstance(v, str) and f"{{{{{gone['id']}." in v)}
+        self.rewire(t, timer)
+        return self._advance(t, timer)
+
+    def wf_add(self, text, timer=None):
+        timer = timer if timer is not None else {}
+        t = self.active
+        text = (text or "").strip()
+        if not t or not t.get("wf") or t["wf"]["accepted"] or not text:
+            return "There's no workflow plan to edit."
+        text, _ = self.ac.correct(text)
+        self._unknown = self.unknown_apps(text)
+        ch = self.choose_tool(text, timer)
+        if ch.get("unavailable") or not ch["tool"]:
+            return "I couldn't find a tool for that step, so the plan is unchanged."
+        sid = f"s{max(int(s['id'][1:]) for s in t['steps']) + 1}"
+        s = {"id": sid, "text": text, "cond": None, "loop": None, "link": "then", "args": {}, "arg_src": {}, "conf": {}, "status": "planned",
+             "ranked": ch["ranked"], "apps": ch["apps"], "tool": ch["tool"], "tie": None, "ft_done": True}
+        self.fill_args(s, text, timer)
+        t["steps"].append(s)
+        self.rewire(t, timer)
+        return self._advance(t, timer)
 
     def approve(self, typed=False, timer=None):
         timer = timer if timer is not None else {}
@@ -1187,6 +1365,8 @@ class Agent:
             return "Please pick one of the options."
         if p["kind"] == "unavailable":
             return self.skip_unavailable(timer) if p["rest"] else self.reply_for(t, p)
+        if p["kind"] == "workflow":
+            return self.wf_accept(timer)
         if p["kind"] == "cards":
             return "Use the **Run** button on the cards once the red fields are filled (nothing runs from a typed yes)."
         if p["kind"] != "approve":

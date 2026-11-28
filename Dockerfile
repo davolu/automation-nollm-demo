@@ -24,7 +24,7 @@ ENV PYTHONUNBUFFERED=1
 COPY models.py ./
 RUN python3 -c "import models; models.get(); print('models cached')"
 
-COPY app.py engine.py catalog.py apps.py cards.py cards_ui.py ./
+COPY app.py engine.py catalog.py apps.py cards.py cards_ui.py workflow.py ./
 COPY data ./data
 COPY .streamlit ./.streamlit
 

@@ -352,3 +352,48 @@ def render_cards(A):
     if c2.button("✖ Cancel", use_container_width=True, key=f"cx_{A.rev}"):
         A.act("cancel")
         st.rerun()
+
+
+def render_workflow(A):
+    """A proposed workflow (vague request): compact step cards, nothing to fill in yet. Use this plan -> the normal cards; Edit -> swap / remove / add."""
+    t = A.active
+    inject_css()
+    editing = st.session_state.get("wf_edit", False)
+    steps = t["steps"]
+    for j, s in enumerate(steps):
+        if j:
+            _arrow(A, t, j)
+        tool = A.index.by_name[s["tool"]]
+        logo, app = _logo(A, tool)
+        with st.container(border=True):
+            risky = ' <span class="sc-warn">changes something</span>' if C.tool_writes(tool) else ""
+            st.markdown(f'<div class="sc-head">{logo}<div><div class="sc-title"><span class="sc-n">{j + 1}</span>'
+                        f'{html.escape(tool.get("title") or C.humanize(tool["name"]))}{risky}</div>'
+                        f'<div class="sc-sub">{html.escape(app)} · {html.escape(tool["name"])}</div></div></div>', unsafe_allow_html=True)
+            st.caption(f"for “{s['text']}”")
+            if editing:
+                c1, c2 = st.columns([1, 1])
+                with c1:
+                    _swap(A, t, s, j)
+                if c2.button("✖ Remove step", key=f"wfrm_{A.rev}_{s['id']}", use_container_width=True):
+                    A.act("wf_remove", j)
+                    st.rerun()
+    if editing:
+        with st.container(border=True):
+            q = st.text_input("Add a step", key=f"wfadd_{A.rev}", placeholder="e.g. post it on instagram")
+            if st.button("➕ Add this step", key=f"wfaddb_{A.rev}", disabled=not q, use_container_width=True):
+                A.act("wf_add", arg=q)
+                st.rerun()
+    st.markdown("&nbsp;", unsafe_allow_html=True)
+    c1, c2, c3 = st.columns([3, 2, 2])
+    if c1.button("✅ Use this plan", type="primary", use_container_width=True, key=f"wfuse_{A.rev}"):
+        st.session_state["wf_edit"] = False
+        A.act("wf_accept")
+        st.rerun()
+    if c2.button("✔ Done editing" if editing else "✏ Edit", use_container_width=True, key=f"wfed_{A.rev}"):
+        st.session_state["wf_edit"] = not editing
+        st.rerun()
+    if c3.button("✖ Cancel", use_container_width=True, key=f"wfcx_{A.rev}"):
+        st.session_state["wf_edit"] = False
+        A.act("cancel")
+        st.rerun()

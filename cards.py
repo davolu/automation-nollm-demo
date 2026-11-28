@@ -557,7 +557,7 @@ def refresh_deps(task):
 
 
 # ------------------------------------------------------------------------------------------------ ranking helper
-def rank_adjust(agent, tool_name, text, prior_entities):
+def rank_adjust(agent, tool_name, text, prior_entities, prior_apps=None):
     """Score delta for a candidate tool: penalise required inputs nothing can supply (binary/file or media link with no
     URL in the request or compatible earlier output; ids with no list tool/example), reward a tool that can consume
     what an earlier step produces."""
@@ -565,25 +565,31 @@ def rank_adjust(agent, tool_name, text, prior_entities):
     if not tool:
         return 0.0
     cache = agent.__dict__.setdefault("_adj_cache", {})
-    key = (tool_name, bool(URL_RE.search(text)), tuple(sorted(prior_entities)))
+    key = (tool_name, text.lower(), tuple(sorted(prior_entities)), tuple(sorted(prior_apps or ())))
     if key in cache:
         return cache[key]
     delta, bonus = 0.0, 0.0
     if not tool["params"] and tool.get("cls") in ("create", "update"):
         delta -= 5.0                  # a create/update tool that declares no inputs cannot carry what the user asked for
-    has_url = bool(URL_RE.search(text)) or bool(re.search(r"\b(attach|attached|upload|uploaded|this (?:file|image|photo|video))\b", text, re.I))
+    has_url = bool(URL_RE.search(text)) or bool(re.search(r"\b(attach|attached|uploaded|this (?:file|image|photo|video))\b", text, re.I))
     fields = build_fields(tool, agent)
     anyof = {n for g in anyof_groups(tool) for n in g}
     for f in fields:
         P = {sing(w) for w in toks(f["name"]) if w in MEDIA_WORDS | {"design", "doc", "report"}} | \
             {sing(w) for w in toks((f["desc"] or "")[:70]) if w in MEDIA_WORDS}
         consumes = bool(P & prior_entities) and f["kind"] in ("media_url", "file", "id")
+        if consumes and f["kind"] == "id" and prior_apps is not None and tool["app"] not in prior_apps:
+            consumes = False          # an id is only meaningful inside the app that issued it; urls/files travel between apps
         if consumes:
             bonus = 4.0
         if f["required"] and f["kind"] in ("file", "media_url") and not has_url and not consumes:
             delta -= 6.0
         elif f["required"] and f["kind"] == "id" and tool.get("cls") == "create" and example_for(f) is None and f["default"] is None and not consumes:
             delta -= 3.0 if f.get("list_tool") else 4.0     # an existing-resource id nobody supplied (a list tool at least lets the user pick)
+    if re.search(r"(?<!\w)#[\w-]+", text) and not any("channel" in (p["name"] + " " + (p.get("desc") or "")[:80]).lower() for p in tool["params"]):
+        delta -= 4.0                      # the request names a #channel and this tool has no input that could take it
+    elif re.search(r"(?<!\w)#[\w-]+", text) and any(p["required"] and "channel" in p["name"].lower() for p in tool["params"]):
+        delta += 1.5                      # ...and this tool needs exactly that input, which the request supplies
     delta = max(delta, -12.0) + bonus
     cache[key] = delta
     return delta

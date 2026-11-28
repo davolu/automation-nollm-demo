@@ -24,5 +24,10 @@ def get():
             _M["rerank"] = CrossEncoder(RERANK_ID, device="cpu")
             _M["extract"] = GLiNER2.from_pretrained(EXTRACT_ID)
             _M["extract"].eval()
+            try:                                       # clause splitting (grammar parser, MIT, ~12 MB); optional: the engine falls back to a regex without it
+                import spacy
+                _M["nlp"] = spacy.load("en_core_web_sm", disable=["ner", "lemmatizer"])
+            except Exception:
+                _M["nlp"] = None
             _M["load_s"] = time.perf_counter() - t
         return _M

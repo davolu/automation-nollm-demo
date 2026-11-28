@@ -36,7 +36,7 @@ def _new_agent():
 
 if "agent" not in st.session_state:
     st.session_state.agent = _new_agent()
-if not hasattr(st.session_state.agent, "cards"):       # a session created by an older build (hot reload): start a fresh agent
+if not hasattr(st.session_state.agent, "cards") or not hasattr(st.session_state.agent, "workflow"):       # a session created by an older build (hot reload): start a fresh agent
     st.session_state.agent = _new_agent()
 A = st.session_state.agent
 
@@ -56,6 +56,9 @@ def _switch_ui():
 
 if A.cards != st.session_state.cards_ui:
     A.cards = st.session_state.cards_ui
+if "wf_on" not in st.session_state:
+    st.session_state.wf_on = A.workflow
+A.workflow = st.session_state.wf_on
 
 
 def render_steps(dbg, show_scores=True):
@@ -128,6 +131,10 @@ st.caption("Public dry-run demo. Try: “create a google doc titled Notes and em
 st.toggle("🧩 Step-card interface (preview)", key="cards_ui", on_change=_switch_ui,
           help="Shows the plan as editable step cards: a form per tool, built from its input schema. Link: add ?ui=cards")
 
+if st.session_state.cards_ui:
+    st.toggle("💡 Suggest a workflow for vague requests", key="wf_on",
+              help="When you describe something to set up (\"an agent that can …\") instead of a task, and I'd otherwise find no tool, I propose a multi-step plan. Requests that already resolve are unaffected.")
+
 # ------------------------------------------------------------------ history
 for i, (role, text, dbg) in enumerate(A.history):
     with st.chat_message(role):
@@ -142,6 +149,9 @@ if t and t["status"] == "open" and t.get("pending"):
     if p["kind"] == "cards":
         import cards_ui
         cards_ui.render_cards(A)
+    elif p["kind"] == "workflow":
+        import cards_ui
+        cards_ui.render_workflow(A)
     elif p["kind"] == "approve":
         with st.container(border=True):
             st.markdown("**Plan card** (dry run)" + ("  ⚠️ includes a risky action" if p.get("risky") else ""))

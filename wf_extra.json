@@ -1,0 +1,21 @@
+{
+ "vague": [
+  {"id":"v_david","text":"a video agent that can create vidoes, characters and image from script given it and it will be 3-5minues in lenght and can also edit videos with prompts"},
+  {"id":"v1_marketing","text":"an assistant that can plan a week of social media posts, write the captions, generate matching images and schedule them across my accounts"},
+  {"id":"v2_sales","text":"a workflow that follows up with new leads, logs the conversation in my CRM and reminds me when a deal goes quiet"},
+  {"id":"v3_faceless","text":"a faceless youtube channel bot that writes a script, makes a voiceover, generates the video and uploads it"},
+  {"id":"v4_support","text":"an agent that reads my support inbox, drafts replies, tags urgent tickets and posts a daily summary to the team"},
+  {"id":"v5_hr","text":"I want a system that onboards new hires by creating their accounts, sending a welcome email and scheduling an intro call"},
+  {"id":"v6_repurpose","text":"a tool that takes my blog posts, turns them into short videos and tweets and publishes them"},
+  {"id":"v7_finance","text":"an app that can track invoices, chase late payments by email and update a spreadsheet"},
+  {"id":"v8_ecom","text":"a bot that watches new orders, creates shipping labels and emails customers their tracking number"}
+ ],
+ "negatives": [
+  {"id":"neg_joke","text":"tell me a joke"},
+  {"id":"neg_capital","text":"what is the capital of France"},
+  {"id":"neg_poem","text":"write me a poem about the sea"},
+  {"id":"neg_cup","text":"who won the 2010 world cup"},
+  {"id":"neg_pizza","text":"order me a large pepperoni pizza"},
+  {"id":"neg_uber","text":"book me an uber to the airport"}
+ ]
+}

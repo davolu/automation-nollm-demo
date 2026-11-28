@@ -35,6 +35,11 @@ def norm(s):
     return " ".join(re.findall(r"[a-z0-9]+", s.lower()))
 
 
+PREPS = {"on", "in", "via", "using", "with", "through", "to", "into", "from", "within", "at", "inside", "by"}
+OBJECT_NOUNS = {"link", "links", "url", "urls", "video", "videos", "file", "files", "doc", "docs", "document", "documents", "image", "images",
+                "audio", "clip", "clips", "recording", "summary", "report", "thumbnail", "id", "output", "result", "results", "post", "posts"}
+
+
 class AppResolver:
     def __init__(self, apps):
         self.alias = {}                       # normalised alias -> set(slug)
@@ -66,7 +71,7 @@ class AppResolver:
         self.variants = {s for s in self.slugs if s.endswith("_mcp") and s[:-4] in self.slugs}
         self.bundles = set()
 
-    def detect(self, text, verify=None):
+    def detect(self, text, verify=None, spans=None):
         """Slugs of apps the user named (set). A single-word alias that is also a common English word ("monday", "drive")
         needs a preposition before it AND, when `verify` is given, the context check verify(alias) -> bool (the entity
         model must label that word as a software app, not a date/place/thing)."""
@@ -81,11 +86,34 @@ class AppResolver:
                         continue
                     hit = n
                     found |= self.alias[k]
+                    if spans is not None:
+                        spans.append((set(self.alias[k]), i, n))
                     break
             i += hit or 1
         found = {x for x in found if not (x in self.variants and x[:-4] in found)}   # "canva" must not also pull "canva_mcp"
         if len(found) > 1:
             found = {x for x in found if x not in getattr(self, "bundles", set())} or found
+        return found
+
+    def detect_target(self, text, verify=None):
+        """Like detect, but an app named only as a describer of an object ("post the YouTube link in #x on Slack": YouTube describes
+        the link) is dropped when another app is named as the place the action happens (preposition + app)."""
+        spans = []
+        found = self.detect(text, verify, spans)
+        if len(found) < 2:
+            return found
+        toks = re.findall(r"[a-z0-9]+", text.lower())
+        cued, desc = set(), set()
+        for slugs, i, n in spans:
+            before = toks[max(0, i - 2):i]
+            after = toks[i + n] if i + n < len(toks) else ""
+            if any(w in PREPS for w in before):
+                cued |= slugs
+            elif after in OBJECT_NOUNS:
+                desc |= slugs
+        desc -= cued
+        if cued and desc and (found - desc):
+            return found - desc
         return found
 
     def is_alias_word(self, w):
