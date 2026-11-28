@@ -1,0 +1,15 @@
+# Streamlit Community Cloud: install CPU-only PyTorch from the official CPU wheel index
+# so pip does not pull a multi-GB CUDA build.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0
+streamlit==1.67.0
+sentence-transformers==6.3.0
+transformers==5.24.1
+rank-bm25==0.2.2
+gliner2==2.2.0
+symspellpy==6.10.2
+dateparser==1.5.1
+networkx==3.7
+recognizers-text-suite==1.0.2a2
+emoji==1.7.0
+numpy==2.5.5

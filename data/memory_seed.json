@@ -1,0 +1,10 @@
+{
+ "_note": "Demo memory. Contacts are fake demo addresses (.example). Edit freely.",
+ "contacts": {
+  "sam": "sam.okafor@acme.example",
+  "joe": "joe.bello@acme.example",
+  "ada": "ada.eze@acme.example"
+ },
+ "facts": {},
+ "app_prefs": {}
+}

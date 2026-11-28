@@ -1,0 +1,9 @@
+[server]
+headless = true
+# Streamlit Cloud sits behind a proxy; leaving CORS/XSRF at defaults is safer there.
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = true
