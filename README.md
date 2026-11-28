@@ -95,6 +95,36 @@ Cold start about 9 s.
 
 These are small hand-written sets. Treat the numbers as a rough signal, not a benchmark.
 
+
+## Step-card interface (preview)
+Open the app with `?ui=cards` (or flip the **🧩 Step-card interface (preview)** toggle under the title). The default chat UI is unchanged.
+
+Chat still builds the plan, but each step is shown as a card (app logo, tool title, a ⇄ swap button with the next-best tools and a
+search box) and the inputs are a form generated from that tool's JSON input schema, so nothing is asked one question at a time:
+
+| schema | widget |
+|---|---|
+| string | text input; textarea for prompt/body/message/caption-like fields |
+| enum / single option | select (a single option is filled in) |
+| boolean, integer/number (min/max) | toggle, number input with limits |
+| array | one entry per line (multi-select if the items are an enum) |
+| binary / file-upload / base64 | file uploader or "output of Step N" (typed text such as "Binary" is rejected) |
+| media URL | link, upload, or "output of Step N" |
+| id | picker filled by a **simulated** call to a list/search tool of the same app (the tool named in the field description, or a read tool whose object noun matches the id's noun) |
+
+Prefill (marked **auto** / **from your request** / **linked**): values extracted from the sentence, the sentence's own words into the
+prompt/text/body/caption-like field (chosen by description similarity), defaults, single enum options, config-like examples from the schema or an
+"e.g. 'x'" in the description (never emails, links or sentences; opaque ids are left for the picker). Missing required fields are red; optional
+ones sit under **More options**. Any field can be linked to an earlier step's output (`url`, `id`, `name`, `content`) from a dropdown; links are
+suggested when the earlier step's noun matches the field (image → image url). "At least one of a, b, c must be provided" in a description is
+enforced. The Run button is disabled until every required field is valid (type-checked); plans that write something show **Approve & run (simulated)**.
+Chat edits ("change the caption to 'X'") update the cards, touching only the field the sentence names.
+
+Ranking also changed (both UIs): a candidate tool that needs an input nothing can supply (required binary/media field with no link or upload in
+the request, a create tool with no declared inputs, a required existing-resource id) is penalised, and one that can consume what an earlier step makes
+is rewarded. Code: `cards.py` (logic, no Streamlit), `cards_ui.py` (drawing), `enrich_shards.py` (adds enum/default/example/min/max/format to the
+shards from the raw catalogue; run once after `build_catalog.py`), `tests_cards.py` (23 logic checks).
+
 ## Known failures / limits
 - **Look-alike tools remain the weakest link.** With 112k tools, many apps have near-twins ("send email" vs "send draft", Trello search vs get cards). Ties ask you to choose; sometimes the right tool is not among the options. Fine-tuning a cross-encoder on tool data with hard negatives is the real fix.
 - **"No tool" detection is only moderate.** Negative probes score 17-31, positives 17.7-54, so the threshold (20) is a compromise: "order a pizza" / "book me an uber" can still map to some app's tool.

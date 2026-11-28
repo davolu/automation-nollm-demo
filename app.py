@@ -8,7 +8,8 @@ import tempfile
 
 import streamlit as st
 
-st.set_page_config(page_title="Automation assistant (no LLM, dry run)", page_icon="⚙️", layout="wide")
+st.set_page_config(page_title="Automation assistant (no LLM, dry run)", page_icon="⚙️", layout="wide",
+                   initial_sidebar_state="collapsed")
 
 
 @st.cache_resource(show_spinner="Loading CPU models (bge-small, MiniLM cross-encoder, GLiNER2)… first load can take a few minutes")
@@ -36,6 +37,23 @@ def _new_agent():
 if "agent" not in st.session_state:
     st.session_state.agent = _new_agent()
 A = st.session_state.agent
+
+# Interface: classic chat (default, unchanged) or the step-card preview (?ui=cards or the sidebar toggle)
+if "cards_ui" not in st.session_state:
+    st.session_state.cards_ui = st.query_params.get("ui", "") == "cards"
+
+
+def _switch_ui():
+    A.cards = st.session_state.cards_ui
+    A.reset()                      # a plan made in the other interface is not carried over
+    if st.session_state.cards_ui:
+        st.query_params["ui"] = "cards"
+    elif "ui" in st.query_params:
+        del st.query_params["ui"]
+
+
+if A.cards != st.session_state.cards_ui:
+    A.cards = st.session_state.cards_ui
 
 
 def render_steps(dbg, show_scores=True):
@@ -105,6 +123,9 @@ st.title("Automation chat (no LLM)")
 st.caption("Public dry-run demo. Try: “create a google doc titled Notes and email the link to joe with gmail” · "
            "“post 'deploy done' in #eng on slack” · then follow up with “change the channel to #ops”.")
 
+st.toggle("🧩 Step-card interface (preview)", key="cards_ui", on_change=_switch_ui,
+          help="Shows the plan as editable step cards: a form per tool, built from its input schema. Link: add ?ui=cards")
+
 # ------------------------------------------------------------------ history
 for i, (role, text, dbg) in enumerate(A.history):
     with st.chat_message(role):
@@ -116,7 +137,10 @@ for i, (role, text, dbg) in enumerate(A.history):
 t = A.active
 if t and t["status"] == "open" and t.get("pending"):
     p = t["pending"]
-    if p["kind"] == "approve":
+    if p["kind"] == "cards":
+        import cards_ui
+        cards_ui.render_cards(A)
+    elif p["kind"] == "approve":
         with st.container(border=True):
             st.markdown("**Plan card** (dry run)" + ("  ⚠️ includes a risky action" if p.get("risky") else ""))
             for n, s in enumerate(t["steps"]):

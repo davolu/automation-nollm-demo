@@ -89,6 +89,7 @@ class Catalog:
         self.app_emb = np.load(FULL / "app_emb.npy")                      # float32, (A, 384)
         self.verbs = json.loads((FULL / "verbs.json").read_text())
         self.custom = {}
+        self.custom_apps = set()
         self._merge_custom(embed_custom)
         self.n = len(self.names)
         self.name_idx = {n: i for i, n in enumerate(self.names)}
@@ -115,6 +116,7 @@ class Catalog:
         for t in rows:
             slug = t["app"].lower()
             if slug not in {a["slug"] for a in self.apps}:
+                self.custom_apps.add(slug)
                 self.apps.append({"slug": slug, "name": t.get("app_name", t["app"]), "url": "", "desc": t.get("app_desc", ""),
                                   "cat": t.get("category", "custom")})
                 self.app_emb = np.vstack([self.app_emb, np.zeros((1, self.app_emb.shape[1]), np.float32)])

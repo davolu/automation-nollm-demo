@@ -26,6 +26,7 @@ from rank_bm25 import BM25Okapi
 import models
 import catalog as catmod
 import apps as appsmod
+import cards as cardsmod
 
 HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"
@@ -432,6 +433,8 @@ class Agent:
         self.memory = Memory(memory_path or os.environ.get("NOLLM_MEMORY") or _fresh_memory_path())
         self.resolver = shared["resolver"]
         self.ac = AutoCorrect(self.catalog, self.memory, self.resolver)
+        self.cards = False        # step-card UI mode: no one-by-one questions, forms are built from the tool schemas
+        self.rev = 0              # bumped whenever the engine (not the user's widgets) changes a task
         self.tasks = []           # list of task dicts; last one is "active"
         self.history = []         # (role, text, debug)
         self._rank_cache = {}
@@ -546,7 +549,7 @@ class Agent:
         return out
 
     # ------------------------------------------------------------------ choose tool
-    def choose_tool(self, text, timer, restrict_apps=None):
+    def choose_tool(self, text, timer, restrict_apps=None, prior=None):
         t0 = time.perf_counter()
         apps = restrict_apps or detect_apps(text) or None
         unk = [u for u in getattr(self, "_unknown", []) if u.lower() in text.lower()]
@@ -562,6 +565,10 @@ class Agent:
         timer["rerank"] = timer.get("rerank", 0) + (time.perf_counter() - t1) * 1000
         ranked = self._collapse_duplicates(ranked)
         top = ranked[:5]
+        if len(top) > 1:
+            # prefer tools whose required inputs can actually be supplied (and that can consume an earlier step's output)
+            adj = [(n, sc + cardsmod.rank_adjust(self, n, text, prior or set())) for n, sc in top]
+            top = sorted(adj, key=lambda x: -x[1])
         res = {"ranked": top, "apps": sorted(apps or []), "tool": None, "tie": None}
         if not top or top[0][1] < (NONE_THRESHOLD_APP if apps else NONE_THRESHOLD):
             return res
@@ -640,6 +647,9 @@ class Agent:
         alias = set(self.resolver.alias)
         vals = {k: v for k, v in vals.items() if not (isinstance(v, str) and v.lower().strip() in alias)}
         vals = {k: v for k, v in vals.items() if not (isinstance(v, str) and v.lower().strip(" .,") in STOPVALUES)}
+        vals = {k: ([x for x in v if str(x).lower().strip(" .,") not in STOPVALUES] if isinstance(v, list) else v)
+                for k, v in vals.items()}
+        vals = {k: v for k, v in vals.items() if v != []}
         for k in [k for k in vals if PEOPLE_PARAM.search(k) and NOT_RECIPIENT.search(k) and not (k in {p["name"] for p in params if p["required"]})
                   and not (isinstance(vals[k], str) and EMAIL_RE.search(vals[k]))]:
             del vals[k]          # "from"/"sender" fields are never a person the user names as a recipient
@@ -835,7 +845,11 @@ class Agent:
         for i, sg in enumerate(segs):
             s = {"id": f"s{i + 1}", "text": sg["text"], "cond": sg["cond"], "loop": sg["loop"], "link": sg["link"],
                  "args": {}, "arg_src": {}, "conf": {}, "status": "planned"}
-            ch = self.choose_tool(sg["text"], timer)
+            prior = set()
+            for q in steps:
+                if q.get("tool"):
+                    prior |= cardsmod.entity_tokens(self.index.by_name[q["tool"]])
+            ch = self.choose_tool(sg["text"], timer, prior=prior)
             s["ranked"], s["apps"] = ch["ranked"], ch["apps"]
             s["tool"], s["tie"] = ch["tool"], ch["tie"]
             if ch.get("unavailable"):
@@ -884,8 +898,12 @@ class Agent:
                 return self._unavailable_pending(task)
             if not s["tool"]:
                 return {"kind": "no_tool", "step": s["id"]}
+            if s.get("tie") and self.cards:
+                s["alts"], s["tie"] = s["tie"], None       # card mode: the user can swap the tool on the card instead
             if s.get("tie"):
                 return {"kind": "choice", "step": s["id"], "options": s["tie"]}
+            if self.cards:
+                continue
             tool = self.index.by_name[s["tool"]]
             for k, name in (s.get("unresolved") or {}).items():
                 return {"kind": "contact", "step": s["id"], "param": k, "name": name}
@@ -897,6 +915,12 @@ class Agent:
                 if p["required"] and s["args"].get(p["name"]) in (None, "", []):
                     return {"kind": "value", "step": s["id"], "param": p["name"], "desc": p["desc"]}
         live = [s for s in task["steps"] if s["status"] != "skipped"]
+        if self.cards:
+            if not [s for s in live if s["status"] != "done"]:
+                return None
+            needs = [s for s in live if s["status"] != "done" and tool_kind(self.index.by_name[s["tool"]]) == "write"]
+            return {"kind": "cards", "risky": [s["id"] for s in live if self.index.by_name[s["tool"]]["risky"]],
+                    "writes": [s["id"] for s in needs]}
         needs = [s for s in live if s["status"] != "done" and tool_kind(self.index.by_name[s["tool"]]) == "write"]
         if len(live) > 1 or needs:
             return {"kind": "approve", "risky": [s["id"] for s in live if self.index.by_name[s["tool"]]["risky"]],
@@ -1031,6 +1055,11 @@ class Agent:
         if k == "value":
             nm = pend["param"].replace("_", " ")
             return f"What should I use for **{nm}**? ({pend['desc']})"
+        if k == "cards":
+            n = len([s for s in steps if s["status"] != "skipped"])
+            warn = " ⚠️ Includes a risky action." if pend["risky"] else ""
+            return (f"Here's your plan as {n} step card{'s' if n != 1 else ''} (dry run).{warn} Red fields still need a value; "
+                    "grey “auto” ones I filled in for you. Edit them in the cards or tell me what to change.")
         if k == "approve":
             plan = "\n".join(f"{i + 1}. {self.describe_step(s)}" for i, s in enumerate(steps))
             warn = " ⚠️ Includes a risky action." if pend["risky"] else ""
@@ -1091,11 +1120,13 @@ class Agent:
             reply = self.approve(typed=False, timer=timer)
         elif action == "cancel":
             reply = self.cancel()
+        elif action == "run":
+            reply = self.run_cards(timer)
         else:
             reply = self.choose(idx, timer)
         timer["total"] = (time.perf_counter() - T) * 1000
         self._snapshot(dbg, timer)
-        label = {"approve": "✅ Approve", "cancel": "✖ Cancel"}.get(action, f"Picked option {0 if idx is None else idx + 1}")
+        label = {"approve": "✅ Approve", "cancel": "✖ Cancel", "run": "▶ Run (dry run)"}.get(action, f"Picked option {0 if idx is None else idx + 1}")
         self.history.append(("user", label, None))
         self.history.append(("assistant", reply, dbg))
         return reply, dbg
@@ -1111,6 +1142,9 @@ class Agent:
         dbg["task_status"] = t["status"] if t else None
 
     def _advance(self, task, timer):
+        if self.cards and task["status"] == "open":
+            self.rev += 1
+            cardsmod.prepare(self, task)
         task["pending"] = self.gate(task)
         if task["pending"] is None and task["status"] == "open":
             self.execute(task, timer)
@@ -1153,6 +1187,8 @@ class Agent:
             return "Please pick one of the options."
         if p["kind"] == "unavailable":
             return self.skip_unavailable(timer) if p["rest"] else self.reply_for(t, p)
+        if p["kind"] == "cards":
+            return "Use the **Run** button on the cards once the red fields are filled (nothing runs from a typed yes)."
         if p["kind"] != "approve":
             return self.reply_for(t, p)
         if typed and p["kind"] == "approve" and (p["risky"] or p["writes"]):
@@ -1168,6 +1204,53 @@ class Agent:
             if s["id"] in t["pending"]["blocked"]:
                 s["status"] = "skipped"
         return self._advance(t, timer)
+
+    # ------------------------------------------------------------------ step-card UI helpers
+    def run_cards(self, timer=None):
+        timer = timer if timer is not None else {}
+        t = self.active
+        if not t or t["status"] != "open" or not t.get("pending") or t["pending"]["kind"] != "cards":
+            return "There's nothing to run."
+        bad = [(s["id"], n) for s in t["steps"] if s["tool"] and s["status"] not in ("done", "skipped")
+               for n, (st, _) in cardsmod.validate_step(self, s).items() if st != "ok"]
+        if bad:
+            return f"Not yet: {bad[0][1].replace('_', ' ')} (step {bad[0][0][1:]}) still needs a valid value."
+        for s in t["steps"]:
+            if s["tool"] and s["status"] not in ("done", "skipped"):
+                for f in cardsmod.build_fields(self.index.by_name[s["tool"]], self):
+                    if f["required"] and cardsmod._empty(s["args"].get(f["name"])) and f["default"] is not None:
+                        s["args"][f["name"]] = f["default"]
+        self.execute(t, timer)
+        t["pending"] = None
+        return self.reply_for(t, None)
+
+    def swap_tool(self, sid, tool_name):
+        """Card UI: use another tool for a step; keeps values for parameters the new tool also has."""
+        t = self.active
+        timer = {}
+        s = next(x for x in t["steps"] if x["id"] == sid)
+        s["tool"], s["tie"] = tool_name, None
+        s["auto"], s["unresolved"], s["ft_done"] = {}, {}, False
+        s["status"], s["result"], s["final_args"] = "planned", None, None
+        self.fill_args(s, s["text"], timer, merge=True)
+        self.rewire(t, timer)
+        self._advance(t, timer)
+
+    def set_arg(self, sid, name, value, src="you edited"):
+        """Card UI: a widget changed. Does not bump rev (widgets keep their own state)."""
+        t = self.active
+        s = next(x for x in t["steps"] if x["id"] == sid)
+        was_bound = cardsmod.is_bound(s["args"].get(name))
+        if value is None or value == "" or value == []:
+            s["args"].pop(name, None)
+            s["arg_src"].pop(name, None)
+            if was_bound:
+                s.setdefault("nobind", []).append(name)      # the user unlinked it: do not re-suggest the same link
+        else:
+            s["args"][name] = value
+            s["arg_src"][name] = src
+        s.setdefault("auto", {}).pop(name, None)
+        cardsmod.refresh_deps(t)
 
     def cancel(self):
         t = self.active
@@ -1242,6 +1325,10 @@ class Agent:
         text2, subs = self.memory.substitute(text)
         apps = detect_apps(text2)
         changed = []
+        named_by = {}
+        if self.cards:         # "change the caption to X": only touch parameters the sentence names, if it names any
+            named_by = {s["id"]: cardsmod.named_params(self.index.by_name[s["tool"]], text2) for s in t["steps"] if s["tool"]}
+        any_named = any(named_by.values())
         for s in t["steps"]:
             if not s["tool"]:
                 continue
@@ -1260,6 +1347,12 @@ class Agent:
                     tool = new_tool
             vals, conf = self.extract(text2, tool, timer)
             norm, notes = self.normalise(tool, vals, timer, s)
+            if self.cards:
+                direct = cardsmod.direct_edit(text2, tool)
+                if direct:
+                    dn, _ = self.normalise(tool, direct, timer, s)
+                    norm = {**norm, **dn}
+                norm = cardsmod.scope_edit(tool, norm, named_by.get(s["id"]) if any_named else None)
             additive = re.search(r"\b(also|too|add|as well|plus)\b", text2, re.I) and not re.search(r"\binstead\b", text2, re.I)
             # "cc Joe" / "bcc Ada": people go to the cc/bcc parameter, never replace the main recipient
             ccm = re.search(r"\b(b?cc)\b", text2, re.I)
