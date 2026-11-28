@@ -151,3 +151,9 @@ tests: `tests_workflow.py`.
 
 Conversation state and memory are per Streamlit session (not a shared `memory.json`).
 Deployed on Streamlit Community Cloud from github.com/davolu/automation-nollm-demo.
+
+## HTTP API (Railway / Docker)
+
+`api.py` wraps the engine (unchanged) in a FastAPI service, dry run only. See `Dockerfile.api`, `railway.json`, `requirements-api.txt`.
+`GET /health`, `POST /plan`, `POST /swap`, `POST /suggest`, `POST /workflow`. Optional `X-API-Key` header when `AUTOMATION_API_KEY` is set.
+Streamlit Cloud is unaffected (it builds from `requirements.txt` and `app.py`).

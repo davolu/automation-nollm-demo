@@ -1,0 +1,39 @@
+# Automation planner API (FastAPI, CPU only, no LLM). Build:  docker build -f Dockerfile.api -t automation-nollm-api .
+FROM python:3.12-slim
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# CPU-only PyTorch first (the default wheel is the multi-GB CUDA build); the rest of the pins come from requirements-api.txt
+RUN pip3 install --no-cache-dir torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+
+COPY requirements-api.txt ./
+RUN pip3 install --no-cache-dir -r requirements-api.txt
+
+ENV HF_HOME=/app/.cache/huggingface \
+    HF_HUB_CACHE=/app/.cache/huggingface/hub \
+    HF_HUB_DISABLE_TELEMETRY=1 \
+    TOKENIZERS_PARALLELISM=false \
+    NOLLM_THREADS=2 \
+    MALLOC_ARENA_MAX=2 \
+    PYTHONUNBUFFERED=1
+
+# Bake the public models into the image (bge-small, MiniLM cross-encoder, GLiNER2, spaCy comes from requirements) so a cold start
+# loads from local disk and never waits on the Hub.
+COPY models.py ./
+RUN python3 -c "import models; models.get(); print('models cached')"
+
+COPY api.py engine.py catalog.py apps.py cards.py workflow.py ./
+COPY data ./data
+
+# models are all on disk now: never reach out to the Hub at run time
+ENV HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=5 \
+  CMD curl --fail http://localhost:${PORT:-8000}/health || exit 1
+
+# one worker: the engine's models/index are loaded once per process (memory-mapped tables, ~2 GB total)
+CMD ["sh", "-c", "exec uvicorn api:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1 --timeout-keep-alive 30"]

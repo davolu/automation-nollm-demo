@@ -1,0 +1,20 @@
+# API service only (Docker / Railway). Streamlit Cloud keeps using requirements.txt (this file is not read there).
+# so pip does not pull a multi-GB CUDA build.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.15.0
+sentence-transformers==6.3.0
+transformers==5.24.1
+rank-bm25==0.2.2
+gliner2==2.2.0
+symspellpy==6.10.2
+dateparser==1.5.1
+networkx==3.7
+recognizers-text-suite==1.0.2a2
+emoji==1.7.0
+numpy==2.5.5
+scipy==1.18.1
+packaging>=23.0
+spacy==3.8.18
+en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
+fastapi==0.165.0
+uvicorn==0.55.0
