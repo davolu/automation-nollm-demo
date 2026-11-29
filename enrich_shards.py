@@ -63,6 +63,69 @@ def extra(v, key=''):
     return {k: x for k, x in e.items() if x not in (None, "", False)}
 
 
+
+# Nested properties of object parameters, used by the chat UI to accept plain text and to show subfields.
+# Built from the same raw dump as the shards; keyed by tool slug then parameter name.
+TYPE = {"string": "str", "integer": "int", "number": "num", "boolean": "bool", "array": "list", "object": "dict"}
+MAX_PROPS = 24
+
+
+def _ty(v):
+    ty = v.get("type") if isinstance(v, dict) else None
+    if isinstance(ty, list):
+        ty = next((x for x in ty if x != "null"), "string")
+    return TYPE.get(ty, "str") if ty else "str"
+
+
+def object_props_of(v):
+    """One level of object properties (name, type, required, desc, plus enum/default/fmt when present)."""
+    if not isinstance(v, dict) or not v.get("properties"):
+        return None
+    req = set(v.get("required") or [])
+    rows = []
+    for k, pv in v["properties"].items():
+        if not isinstance(pv, dict):
+            continue
+        d = re.sub(r"\s+", " ", (pv.get("description") or pv.get("title") or k)).strip()[:160]
+        row = {"name": k, "type": _ty(pv), "required": k in req, "desc": d}
+        en = pv.get("enum") or ([pv["const"]] if "const" in pv else None)
+        if en and all(isinstance(x, (str, int, float, bool)) for x in en):
+            row["enum"] = en[:40]
+        if scalar(pv.get("default")) is not None:
+            row["default"] = pv["default"]
+        if pv.get("format"):
+            row["fmt"] = pv["format"]
+        it = pv.get("items")
+        if row["type"] == "list" and isinstance(it, dict):
+            row["item"] = {"t": it.get("type") if isinstance(it.get("type"), str) else "string"}
+        rows.append(row)
+    rows.sort(key=lambda r: (not r["required"]))
+    return rows[:MAX_PROPS] or None
+
+
+def write_object_props(raw=RAW, dest=None):
+    dest = Path(dest) if dest else HERE / "data" / "full" / "object_props.json.gz"
+    out = {}
+    for line in gzip.open(Path(raw) / "tools_raw.jsonl.gz", "rt"):
+        try:
+            d = json.loads(line)
+        except Exception:
+            break
+        props = (d.get("inp") or {}).get("properties") or {}
+        rec = {}
+        for k, v in props.items():
+            rows = object_props_of(v) if isinstance(v, dict) else None
+            if rows:
+                rec[k] = rows
+        if rec:
+            out[d["slug"]] = rec
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(dest, "wt") as f:
+        json.dump(out, f, separators=(",", ":"))
+    print("object_props", len(out), "tools", dest)
+    return dest
+
+
 def main():
     by = collections.defaultdict(dict)
     for line in gzip.open(RAW / "tools_raw.jsonl.gz", "rt"):
@@ -86,6 +149,9 @@ def main():
         with gzip.open(p, "wt") as f:
             json.dump(rows, f, separators=(",", ":"))
     print("patched params", n)
+
+
+    write_object_props()
 
 
 if __name__ == "__main__":

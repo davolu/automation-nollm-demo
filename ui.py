@@ -7,12 +7,12 @@ Pieces (in order): summary, trigger (if any), question* (missing required inputs
 """
 from __future__ import annotations
 
-import re
+import json, re
 
 import cards as C
 
 BIND_ANY = re.compile(r"\{\{(s\d+)\.(\w+)\}\}")
-UI_VAR = re.compile(r"\{(trigger|s\d+)\.(\w+)\}")
+UI_VAR = re.compile(r"(?<!\{)\{(trigger|s\d+)\.(\w+)\}(?!\})")
 MESSAGE_WORDS = {"text", "body", "message", "markdown", "content", "caption", "comment", "html", "reply", "prompt", "bio"}
 TITLE_WORDS = {"title", "name", "subject", "summary", "headline"}
 DESC_WORDS = {"description", "desc", "notes", "note", "details"}
@@ -119,7 +119,7 @@ def q_kind(f, tool=None):
     if k == "bool":
         return "boolean"
     if k == "json":
-        return "text_with_variables"
+        return "object" if C.important_props(f.get("props") or []) else "text_with_variables"
     if k == "textarea" or (k == "text" and set(C.toks(f["name"])) & (MESSAGE_WORDS | TITLE_WORDS | DESC_WORDS)):
         return "text_with_variables"
     return "text"
@@ -139,6 +139,8 @@ def to_binding(value, trigger_id):
 def to_ui(value, trigger_id):
     if isinstance(value, list):
         return [to_ui(x, trigger_id) for x in value]
+    if isinstance(value, dict):
+        return {k: to_ui(v, trigger_id) for k, v in value.items()}
     if not isinstance(value, str):
         return value
     return BIND_ANY.sub(lambda m: var_token(m.group(1), m.group(2), trigger_id), value)
@@ -299,12 +301,10 @@ def build(A, task):
                 q["kind"] = "choice"
             elif f["kind"] == "multiselect" and (f.get("item") or {}).get("enum"):
                 q["options"] = [{"value": e, "label": C.humanize(str(e))} for e in f["item"]["enum"]]
-            if qk == "text_with_variables":
+            if qk in ("text_with_variables", "object"):
                 q["variables"] = ups
                 if f["kind"] == "json":
-                    q["format"] = "json"
-                    title = suggest_template(A, task, j, {"name": "name", "kind": "text"}, tid)
-                    q["suggestion"] = ('{"name": "' + title + '"}') if title else None
+                    q.update(object_question(A, task, j, s, f, tool, tid, ups))
                 else:
                     q["suggestion"] = suggest_template(A, task, j, f, tid)
             elif f["kind"] in ("text", "select") and C.example_for(f) is not None and not C.id_only(next(
@@ -324,6 +324,8 @@ def build(A, task):
                  "default": f.get("default"), "options": [{"value": e, "label": C.humanize(str(e))} for e in (f.get("enum") or [])] or None,
                  "value": _field_value_ui(s["args"].get(f["name"]), tid),
                  "source": (s.get("arg_src") or {}).get(f["name"]) if f["name"] in s["args"] else None}
+            if f["kind"] == "json":
+                o.update(object_question(A, task, j, s, f, tool, tid, ups))
             opt.append(o)
         if opt:
             optional.append({"type": "optional_fields", "step_id": s["id"], "app": app_info(A, tool)["name"], "title": "More options",
@@ -360,6 +362,105 @@ def next_question(pieces):
 
 
 # --------------------------------------------------------------------------------------------- answers and edits
+class AnswerError(ValueError):
+    """A user-facing problem with an answer: the API returns this as error_text, never a raw schema error."""
+    def __init__(self, text):
+        self.text = text
+        super().__init__(text)
+
+
+def _as_field(p, parent_tool):
+    """Treat a sub-property as a regular field so labels and kinds stay generic."""
+    p = dict(p)
+    p.setdefault("desc", "")
+    p.setdefault("enum", p.get("enum"))
+    p.setdefault("default", None)
+    p.setdefault("example", None)
+    p.setdefault("item", p.get("item"))
+    p["kind"] = C.kind_of(p)
+    desc = p.get("desc") or ""
+    if p["kind"] in ("text", "textarea") and re.search(r"yyyy-mm-dd|iso 8601", desc, re.I) and re.search(r"(^|_)(date|due|start|end|on|at)$", p["name"], re.I):
+        p["kind"] = "datetime"
+    p["label"] = p.get("title") or C.humanize(p["name"])
+    return p
+
+
+def object_question(A, task, j, s, f, tool, tid, ups):
+    """Extra keys for an object-type question or optional field: readable suggestion, subfields the client can render."""
+    props = f.get("props") or C.props_of(tool, f) or []
+    important = C.important_props(props)
+    key = C.best_text_prop(props)
+    out = {"format": "object" if important else None, "subfields": None, "suggestion": None}
+    current = s["args"].get(f["name"])
+    if important:
+        subs = []
+        cur = current if isinstance(current, dict) else {}
+        leftover = current if isinstance(current, str) and current.strip() else None
+        for p in important:
+            sf = _as_field(p, tool)
+            qk = q_kind(sf, tool)
+            item = {"field": sf["name"], "label": plain_label(sf, tool), "kind": qk,
+                    "required": bool(p.get("required")), "help": _first_sentence(sf.get("desc")),
+                    "suggestion": None, "options": [{"value": e, "label": C.humanize(str(e))} for e in (sf.get("enum") or [])] or None,
+                    "current": _field_value_ui(cur.get(sf["name"]), tid)}
+            if qk == "text_with_variables":
+                item["suggestion"] = suggest_template(A, task, j, sf, tid)
+            elif leftover and key == sf["name"] and item["current"] is None:
+                item["current"] = leftover
+            if sf.get("default") is not None and item["suggestion"] is None:
+                item["suggestion"] = sf["default"]
+            subs.append(item)
+        out["subfields"] = subs
+        # readable template = the primary text subfield's suggestion, never a raw JSON object
+        primary = next((x for x in subs if x["field"] == key), subs[0])
+        out["suggestion"] = primary.get("suggestion")
+        if isinstance(current, str) and out.get("suggestion") is None:
+            pass
+    else:
+        # no schema: still offer a readable sentence, not {"name": "..."}
+        dummy = {"name": key or "name", "kind": "text"}
+        out["suggestion"] = suggest_template(A, task, j, dummy, tid)
+    return {k: v for k, v in out.items() if v is not None or k == "suggestion"}
+
+
+def _bind_tree(value, trigger_id):
+    if isinstance(value, list):
+        return [_bind_tree(x, trigger_id) for x in value]
+    if isinstance(value, dict):
+        return {k: _bind_tree(v, trigger_id) for k, v in value.items()}
+    return to_binding(value, trigger_id)
+
+
+def coerce_object(f, value, trigger_id, tool=None):
+    """Accept a dict of subfields, valid JSON, or plain text / variable tokens; wrap text into the best string sub-property."""
+    if isinstance(value, (dict, list)):
+        return _bind_tree(value, trigger_id)
+    if not isinstance(value, str):
+        raise AnswerError("I couldn't use that for this field. Try a short name or description.")
+    text = value.strip()
+    if not text:
+        raise AnswerError("Please add a short name or description.")
+    if text.lstrip()[:1] in "{[":
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, (dict, list)):
+                return _bind_tree(parsed, trigger_id)
+        except ValueError:
+            pass
+    bound = to_binding(text, trigger_id)
+    props = f.get("props") or C.props_of(tool, f) or []
+    key = C.best_text_prop(props)
+    if key:
+        return {key: bound}
+    if props:
+        labels = []
+        for p in C.important_props(props) or props[:4]:
+            labels.append(p.get("title") or C.humanize(p["name"]).lower())
+        listed = ", ".join(labels[:5]) if labels else "the fields below"
+        raise AnswerError(f"This needs a few specific details, not just a sentence. Please fill in: {listed}.")
+    return {"name": bound}
+
+
 def coerce(A, s, f, value, trigger_id):
     """User answer -> stored value by the field's type. Variable tokens become bindings."""
     k = f["kind"]
@@ -375,13 +476,8 @@ def coerce(A, s, f, value, trigger_id):
         return iso or value
     if k in ("array", "multiselect", "email") and f["type"] == "list" and isinstance(value, str):
         value = [x.strip() for x in re.split(r"\s*,\s*", value) if x.strip()]
-    if k == "json" and isinstance(value, str):
-        import json
-        try:
-            value = json.loads(to_binding(value, trigger_id))
-        except ValueError:
-            raise KeyError(f"{f['name']} needs a JSON object, e.g. {{\"name\": \"...\"}}")
-        return value
+    if k == "json":
+        return coerce_object(f, value, trigger_id, A.index.by_name.get(s.get("tool")) if s else None)
     if isinstance(value, list):
         return [to_binding(x, trigger_id) for x in value]
     if f["type"] == "str" and isinstance(value, str) and "#" in value[:1] and "channel" in f["name"].lower():

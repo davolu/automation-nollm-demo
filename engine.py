@@ -1086,6 +1086,96 @@ class Agent:
         timer["wire"] = timer.get("wire", 0) + (time.perf_counter() - t0) * 1000
         return order, G
 
+    def _valid_hints(self, apps):
+        """Catalogue slugs from an optional /plan `apps` list (autocomplete chips). Unknown names are dropped."""
+        if not apps:
+            return []
+        idx = {s.lower(): s for s in self.catalog.app_idx}
+        out, seen = [], set()
+        for raw in apps:
+            if not raw or not isinstance(raw, str):
+                continue
+            key = appsmod.norm(raw)
+            slug = idx.get(key) or idx.get(raw.strip().lower())
+            if not slug:
+                hits = self.resolver.alias.get(key) or set()
+                if len(hits) == 1:
+                    slug = next(iter(hits))
+            if slug and slug not in seen:
+                seen.add(slug)
+                out.append(slug)
+        return out
+
+    def _reindex_steps(self, task):
+        m = {s["id"]: f"s{i + 1}" for i, s in enumerate(task["steps"])}
+        if all(a == b for a, b in m.items()):
+            return
+
+        def rewrite(v):
+            if isinstance(v, str):
+                for a, b in m.items():
+                    v = v.replace("{{" + a + ".", "{{" + b + ".")
+                return v
+            if isinstance(v, list):
+                return [rewrite(x) for x in v]
+            if isinstance(v, dict):
+                return {k: rewrite(x) for k, x in v.items()}
+            return v
+
+        for s in task["steps"]:
+            s["id"] = m[s["id"]]
+            s["args"] = rewrite(s.get("args") or {})
+            s["deps"] = [m.get(d, d) for d in s.get("deps") or []]
+
+    def _ensure_hint_apps(self, task, text, timer):
+        """Must-include apps the user picked in autocomplete: add a step for each one that is not already in the plan,
+        but only when a tool of that app actually fits the request (same threshold as a named-app split)."""
+        hints = list(getattr(self, "_hint_apps", None) or [])
+        if not hints:
+            return
+        used = {self.index.by_name[s["tool"]]["app"] for s in task["steps"]
+                if s.get("tool") and s["tool"] in self.index.by_name}
+        added = False
+        for app in hints:
+            if app in used or app not in self.catalog.app_idx:
+                continue
+            texts = [(text, False)]
+            for s in task["steps"]:
+                texts.append((s["text"], s.get("kind") == "trigger"))
+            best_sc, best_text, best_trig = -1.0, text, False
+            for t, trig in texts:
+                ranked = (self.trigger_rank(t, {app}) if trig else self.rank(t, {app})) or []
+                sc = ranked[0][1] if ranked else -1.0
+                if sc > best_sc:
+                    best_sc, best_text, best_trig = sc, t, trig
+            if best_sc < SPLIT_THRESHOLD:
+                continue
+            has_trig = any(s.get("kind") == "trigger" for s in task["steps"])
+            make_trig = best_trig or (not has_trig and bool(TRIGGER_LEAD_RE.match(text or "")))
+            if make_trig and not has_trig:
+                ch = self.choose_trigger(best_text, timer, restrict_apps={app})
+            else:
+                ch = self.choose_tool(best_text, timer, restrict_apps={app})
+                make_trig = False
+            if not ch.get("tool"):
+                continue
+            if make_trig and self.index.by_name[ch["tool"]].get("cls") != "read":
+                make_trig = False
+            i = 0 if make_trig else len(task["steps"])
+            s = {"id": "_hint", "text": best_text, "cond": None, "loop": None,
+                 "link": "start" if i == 0 else "seq", "args": {}, "arg_src": {}, "conf": {}, "status": "planned",
+                 "ranked": ch["ranked"], "apps": ch["apps"], "tool": ch["tool"], "tie": ch.get("tie")}
+            if make_trig:
+                s["kind"] = "trigger"
+            self.fill_args(s, best_text, timer)
+            task["steps"].insert(i, s)
+            if i == 0 and task["steps"][1:]:
+                task["steps"][1]["link"] = "seq"
+            used.add(app)
+            added = True
+        if added:
+            self._reindex_steps(task)
+
     # ------------------------------------------------------------------ build a task from a request
     def build_task(self, text, timer):
         t0 = time.perf_counter()
@@ -1114,6 +1204,7 @@ class Agent:
                 self.fill_args(s, sg["text"], timer)
             steps.append(s)
         task = {"id": _hid(text, time.time()), "request": text, "steps": steps, "status": "open", "pending": None}
+        self._ensure_hint_apps(task, text, timer)
         self.rewire(task, timer)
         return task
 
@@ -1358,9 +1449,10 @@ class Agent:
                 allowed |= {"yes"}
         return allowed
 
-    def handle(self, raw):
+    def handle(self, raw, hint_apps=None):
         timer, dbg = {}, {"input": raw}
         T = time.perf_counter()
+        self._hint_apps = self._valid_hints(hint_apps)
         t0 = time.perf_counter()
         text, changes = self.ac.correct(raw)
         timer["autocorrect"] = (time.perf_counter() - t0) * 1000

@@ -6,7 +6,7 @@ tool or sentence. DRY RUN: the "list tool calls" here only produce deterministic
 """
 from __future__ import annotations
 
-import hashlib, json, re
+import gzip, hashlib, json, re
 from pathlib import Path
 
 import numpy as np
@@ -86,6 +86,110 @@ def object_head(tool):
 
 
 # ------------------------------------------------------------------------------------------------ field kinds
+
+_OBJECT_PROPS = None
+TEXT_PROP_WORDS = {"name", "title", "subject", "summary", "headline", "notes", "note", "text", "body", "message",
+                   "content", "description", "desc", "details", "caption", "comment", "comments"}
+
+
+def load_object_props():
+    """Nested properties of object-type parameters, from the catalogue (any app). Loaded once."""
+    global _OBJECT_PROPS
+    if _OBJECT_PROPS is None:
+        path = DATA / "full" / "object_props.json.gz"
+        _OBJECT_PROPS = json.loads(gzip.open(path, "rt").read()) if path.exists() else {}
+    return _OBJECT_PROPS
+
+
+def props_of(tool, param=None):
+    """Sub-properties of an object parameter. `param` is a param/field dict or a parameter name."""
+    if isinstance(param, dict) and param.get("props"):
+        return param["props"]
+    name = param if isinstance(param, str) else (param or {}).get("name")
+    if not tool or not name:
+        return []
+    tool_name = tool if isinstance(tool, str) else tool.get("name")
+    rows = (load_object_props().get(tool_name) or {}).get(name) or []
+    if isinstance(param, dict):
+        param["props"] = rows
+    return rows
+
+
+def best_text_prop(props):
+    """The string sub-property a plain-language answer should fill: prefer required name/title, then notes/text/body."""
+    if not props:
+        return None
+    title = {"name", "title", "subject", "summary", "headline"}
+    notes = {"notes", "note", "text", "body", "message", "content", "description", "desc", "details", "caption", "comment"}
+    def score(p):
+        if p.get("type") != "str" or id_only(p):
+            return -1
+        nt = set(toks(p["name"]))
+        sc = 0
+        if p.get("required"):
+            sc += 10
+        if nt & title:
+            sc += 6
+        if nt & notes:
+            sc += 4
+        if nt & TEXT_PROP_WORDS:
+            sc += 1
+        return sc
+    best = max(props, key=score)
+    return best["name"] if score(best) > 0 else None
+
+
+_IDISH_DESC = re.compile(
+    r"\b(gid|uuid|urn)\b|\b(identifier|id) of\b|must be a numeric|long numeric string|record id|resource id",
+    re.I)
+
+
+def looks_like_id_prop(p):
+    """Optional sub-property that is clearly an opaque identifier (from its name or description), not a value the user types."""
+    if id_only(p):
+        return True
+    d = (p.get("desc") or "")[:160]
+    return bool(_IDISH_DESC.search(d))
+
+
+def important_props(props):
+    """Required sub-properties plus a few useful optional ones (text, dates, enums, bools) — not ids or nested objects."""
+    if not props:
+        return []
+    req, opt = [], []
+    have_plain_notes = any(p["name"] in ("notes", "text", "body", "description") for p in props)
+    for p in props:
+        if p.get("type") == "dict":
+            continue
+        if not p.get("required") and looks_like_id_prop(p):
+            continue
+        if have_plain_notes and p["name"].startswith("html_"):
+            continue
+        if not p.get("required") and re.search(r"\bdeprecated\b", p.get("desc") or "", re.I):
+            continue
+        nt = set(toks(p["name"]))
+        k = kind_of(p)
+        useful = k in ("text", "textarea", "datetime", "bool", "select", "email", "int", "num") or bool(nt & TEXT_PROP_WORDS) or bool(nt & {"due", "start", "end"})
+        if p.get("required") or useful:
+            (req if p.get("required") else opt).append(p)
+    def rank(p):
+        k, nt = kind_of(p), set(toks(p["name"]))
+        if k == "textarea" or nt & {"notes", "note", "description", "details", "body", "text", "content", "message"}:
+            return 0
+        if k == "datetime" or nt & {"due", "start", "end"}:
+            return 1
+        if k == "email" or nt & {"assignee", "assignees", "recipient"}:
+            return 2
+        if k == "select":
+            return 3
+        if k in ("int", "num"):
+            return 4
+        if k == "bool":
+            return 6
+        return 5
+    opt.sort(key=lambda p: (rank(p), p["name"]))
+    return req + opt[:5]
+
 def kind_of(p):
     t, nt = p["type"], set(toks(p["name"]))
     d = (p.get("desc") or "").lower()
@@ -143,7 +247,7 @@ def build_fields(tool, agent=None):
              "required": bool(p["required"]) and not COND_RE.search(desc), "desc": desc, "enum": p.get("enum"),
              "default": p.get("default"), "example": p.get("example"), "dex": p.get("dex"), "min": p.get("min"),
              "max": p.get("max"), "maxlen": p.get("maxlen"), "fmt": p.get("fmt"), "item": p.get("item"),
-             "anyof": p["name"] in ingroup}
+             "anyof": p["name"] in ingroup, "props": p.get("props") or props_of(tool, p)}
         if k in ("text", "textarea", "email") and agent is not None:
             lt = list_tool_for(agent, tool, p)
             if lt:                                   # description names a list tool / name matches an entity -> picker

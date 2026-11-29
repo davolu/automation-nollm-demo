@@ -118,3 +118,58 @@ class AppResolver:
 
     def is_alias_word(self, w):
         return w in self.words
+
+
+def search_apps(apps, q, limit=8, alias=None, variants=None):
+    """Lightweight catalogue autocomplete: toolkit slugs whose name, slug or alias starts with / contains q.
+    Nothing is hardcoded per app. `apps` is the catalogue's app list (slug, name)."""
+    qn = norm(q)
+    if not qn:
+        return []
+    limit = max(1, min(int(limit or 8), 20))
+    variants = variants or set()
+    by_slug = {a["slug"]: a for a in apps}
+    # alias -> slugs, for prefix matches against aliases too
+    alias = alias or {}
+    scores = {}
+    def bump(slug, sc):
+        if slug in by_slug:
+            scores[slug] = max(scores.get(slug, -1), sc)
+
+    for a in apps:
+        slug, name = a["slug"], a["name"]
+        forms = [norm(name), norm(slug), norm(slug.replace("_", " ")), norm((name or "").replace(" ", ""))]
+        for f in forms:
+            if not f:
+                continue
+            if f == qn:
+                bump(slug, 100)
+            elif f.startswith(qn):
+                bump(slug, 80 - min(len(f), 40) * 0.2)
+            elif qn in f:
+                bump(slug, 35 - min(f.find(qn), 20) * 0.3)
+    for form, slugs in alias.items():
+        if not form:
+            continue
+        hit = None
+        if form == qn:
+            hit = 90
+        elif form.startswith(qn):
+            hit = 70 - min(len(form), 40) * 0.2
+        elif qn in form:
+            hit = 25
+        if hit is not None:
+            for slug in slugs:
+                bump(slug, hit)
+    ranked = sorted(scores.items(), key=lambda kv: (-(kv[1] - (5 if kv[0] in variants else 0)), by_slug[kv[0]]["name"].lower()))
+    # prefer a base app over its _mcp / bundle variant when both matched
+    out = []
+    for slug, _ in ranked:
+        base = slug[:-4] if slug.endswith("_mcp") else slug
+        if slug in variants and base in scores:
+            continue
+        a = by_slug[slug]
+        out.append({"slug": slug, "name": a["name"], "logo": f"https://logos.composio.dev/api/{slug}"})
+        if len(out) >= limit:
+            break
+    return out

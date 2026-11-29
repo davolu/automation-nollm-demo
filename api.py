@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 import cards as C
 import engine
+import apps as appsmod
 import ui as UI
 
 SESSION_TTL = float(os.environ.get("NOLLM_SESSION_TTL", "1800"))
@@ -186,6 +187,7 @@ def require_key(x_api_key: Optional[str] = Header(default=None)):
 
 class PlanIn(BaseModel):
     text: str = Field(min_length=1, max_length=MAX_TEXT)
+    apps: Optional[list[str]] = Field(default=None, description="toolkit slugs from app autocomplete; each is a must-include hint")
     suggest_workflow: bool = True
     include_schema: bool = False         # attach each tool's full parameter list (fields) to every step
 
@@ -219,12 +221,22 @@ def health():
             "auth_required": bool(os.environ.get("AUTOMATION_API_KEY"))}
 
 
+@app.get("/apps", dependencies=[Depends(require_key)])
+def list_apps(q: str = "", limit: int = 8):
+    """Autocomplete over the live catalogue: apps whose name, slug or alias matches `q`.
+    Returns `{slug, name, logo}` for each hit. Empty `q` returns an empty list."""
+    sh = engine.get_shared()
+    resolver = sh["resolver"]
+    items = appsmod.search_apps(sh["catalog"].apps, q, limit=limit, alias=resolver.alias, variants=resolver.variants)
+    return {"q": q, "items": items}
+
+
 @app.post("/plan", dependencies=[Depends(require_key)])
 def plan(body: PlanIn):
     """Request -> ordered, linked steps (tool slug, app, filled args, scores, risky/approval flags). Dry run: nothing is executed."""
     with _LOCK:
         sid, A = _new_session(body.suggest_workflow)
-        reply, dbg = A.handle(body.text)
+        reply, dbg = A.handle(body.text, hint_apps=body.apps)
         return _plan(A, sid, reply, dbg, body.include_schema)
 
 
@@ -334,6 +346,10 @@ def _set(body, src):
         _open_plan(A)
         try:
             f, v = UI.set_value(A, body.step_id, body.field, body.value, src)
+        except UI.AnswerError as e:
+            res = _plan(A, body.session_id, e.text, {}, body.include_schema)
+            res["error_text"] = e.text
+            return res
         except KeyError as e:
             raise HTTPException(422, str(e).strip("'\""))
         tid = UI.trigger_id_of(A.active)
