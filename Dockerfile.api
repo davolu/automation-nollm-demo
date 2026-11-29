@@ -16,7 +16,7 @@ ENV HF_HOME=/app/.cache/huggingface \
     HF_HUB_CACHE=/app/.cache/huggingface/hub \
     HF_HUB_DISABLE_TELEMETRY=1 \
     TOKENIZERS_PARALLELISM=false \
-    NOLLM_THREADS=2 \
+    NOLLM_THREADS=4 \
     MALLOC_ARENA_MAX=2 \
     PYTHONUNBUFFERED=1
 

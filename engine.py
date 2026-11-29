@@ -15,7 +15,7 @@ Stages (each timed in ms per turn):
 """
 from __future__ import annotations
 
-import copy, datetime as dt, gzip, hashlib, json, os, re, time
+import collections, copy, datetime as dt, gzip, hashlib, json, os, re, time
 from pathlib import Path
 import threading
 
@@ -172,6 +172,21 @@ class ToolIndex:
         return self.cat.search(q, apps=apps, k=k, qv=self.qvec(q))
 
     def rerank(self, query, cand):
+        """Pure function of (query, candidates): memoised process-wide so sessions/edits never re-score the same pair."""
+        key = (query, tuple(int(i) for i in cand))
+        with _CACHE_LOCK:
+            hit = _RERANK_CACHE.get(key)
+            if hit is not None:
+                _RERANK_CACHE.move_to_end(key)
+                return list(hit)
+        out = self._rerank(query, cand)
+        with _CACHE_LOCK:
+            _RERANK_CACHE[key] = tuple(out)
+            while len(_RERANK_CACHE) > 2000:
+                _RERANK_CACHE.popitem(last=False)
+        return out
+
+    def _rerank(self, query, cand):
         M = models.get()
         request = query
         query = intent_text(query)
@@ -187,6 +202,11 @@ class ToolIndex:
 
 
 # ----------------------------------------------------------------------------- autocorrect
+_RERANK_CACHE = collections.OrderedDict()
+_EXTRACT_CACHE = collections.OrderedDict()
+_CACHE_LOCK = threading.Lock()
+
+
 class AutoCorrect:
     def __init__(self, cat, memory, resolver):
         sh = _SHARED
@@ -400,6 +420,7 @@ CONNECTIVES = [
 COND_RE = re.compile(r"^(?:if|when|in case)\s+(.+?),\s*(?:then\s+)?(.+)$", re.I)
 LOOP_RE = re.compile(r"^for (?:each|every)\s+(.+?),\s*(.+)$", re.I)
 TRIGGER_WORDS = {"when", "whenever", "once"}
+TRIGGER_COLLECTION_VERBS = {"list", "fetch", "search", "query", "watch", "poll", "find", "recent"}   # reads that return what is new, not one item by id
 TRIGGER_LEAD_RE = re.compile(r"^(?:whenever|when|once|every time|each time)\s+", re.I)
 
 
@@ -517,10 +538,52 @@ class Agent:
         return r and r[0][1] >= SPLIT_THRESHOLD
 
     def _trigger_ok(self, s):
-        """An event clause becomes a step only when it is something a tool can observe: the best tool inside the apps it names is a read/list/fetch one."""
+        """An event clause becomes a step only when it is something a tool can observe: the best tool inside the apps it names is a read/list/fetch one.
+        When the clause names an app, an event in that app is observable when the app has a read tool that matches it (an event is never a
+        send/create tool, so write tools that happen to rank higher do not count against it)."""
         s = s.strip(" ,.")
-        r = self.rank(s, detect_target_apps(s) or None) if len(s.split()) > 1 else None
-        return bool(r) and r[0][1] >= SPLIT_THRESHOLD and self.index.by_name[r[0][0]].get("cls") == "read"
+        apps = detect_target_apps(s)
+        r = self.rank(s, apps or None) if len(s.split()) > 1 else None
+        if bool(r) and r[0][1] >= SPLIT_THRESHOLD and self.index.by_name[r[0][0]].get("cls") == "read":
+            return True
+        if apps and r:
+            best = self.trigger_rank(s, apps)
+            return bool(best) and best[0][1] >= SPLIT_THRESHOLD
+        return False
+
+    def _event_nouns(self, text):
+        """Nouns of an event clause ("a new email arrives ..." -> {email, invoice}), singular, without app names."""
+        doc = self._parse(text)
+        if doc is None:
+            words = re.findall(r"[a-z]+", text.lower())
+        else:
+            words = [t.lower_ for t in doc if t.pos_ in ("NOUN", "PROPN")]
+        appw = set(self.resolver.alias)
+        return {cardsmod.sing(w) for w in words if w not in appw and len(w) > 2}
+
+    def trigger_rank(self, text, apps=None):
+        """Tools that can WATCH for the event in a trigger clause: read tools only (never send/create/update/delete), re-scored for what a
+        trigger needs: a collection read (list/fetch/search/watch ...), about the clause's nouns, and callable without an id the event cannot supply.
+        Everything comes from the tool's own slug, class and schema."""
+        apps = apps or detect_target_apps(text) or None
+        r = self.rank(text, apps)
+        nouns = self._event_nouns(text)
+        out = []
+        for n, sc in r:
+            tl = self.index.by_name[n]
+            if tl.get("cls") != "read":
+                continue
+            words = cardsmod.toks(n.split("_", 1)[-1])
+            adj = 0.0
+            if words and words[0] in TRIGGER_COLLECTION_VERBS:
+                adj += 4.0
+            if nouns & cardsmod.entity_tokens(tl):
+                adj += 4.0
+            if any(p["required"] and cardsmod.kind_of(p) == "id" for p in tl["params"]):
+                adj -= 6.0
+            out.append((n, sc + adj))
+        out.sort(key=lambda x: -x[1])
+        return out
 
     # ------------------------------------------------------------------ trigger / event clauses, negated fillers, several apps in one clause
     def _parse(self, text, protected=()):
@@ -557,6 +620,18 @@ class Agent:
             if len(trig.split()) < 3 or len(rest.split()) < 2:
                 continue
             return trig, rest
+        # the parser sometimes makes a sentence-initial event clause the ROOT and the action a conjunct of it: the event is then everything
+        # from the trigger word to the first comma at that level
+        first = [t for t in doc if not t.is_space][:3]
+        lead = first[0].lower_ if first else ""
+        if lead in TRIGGER_WORDS - {"when"} or (len(first) > 1 and lead in ("every", "each") and first[1].lower_ == "time"):
+            comma = next((t for t in doc if t.text == "," and not any(a <= t.idx < b for a, b in protected)), None)
+            if comma is not None:
+                trig = TRIGGER_LEAD_RE.sub("", text[:comma.idx]).strip(" ,.;")
+                rest = text[comma.idx + 1:].strip(" ,.;")
+                rest = re.sub(r"^(?:then|and)\s+", "", rest, flags=re.I)
+                if len(trig.split()) >= 3 and len(rest.split()) >= 2 and request_class(rest) is not None:
+                    return trig, rest
         return None
 
     def _negated_command(self, text, protected=()):
@@ -604,7 +679,7 @@ class Agent:
         if trig and self._trigger_ok(trig[0]) and self._seg_ok(trig[1]):
             rest = self._split_plain(trig[1], timer)
             rest[0]["link"] = "seq"
-            out = [{"text": trig[0], "link": "start", "cond": None, "loop": None}] + rest
+            out = [{"text": trig[0], "link": "start", "cond": None, "loop": None, "trigger": True}] + rest
         if out is None:
             out = self._split_plain(text, timer)
         if len(out) > 1:
@@ -736,6 +811,19 @@ class Agent:
                     res["tie"] = [top[0][0], top[1][0]]
         return res
 
+    def choose_trigger(self, text, timer, restrict_apps=None):
+        """The tool for a trigger step: the best trigger_rank tool (read-only). Falls back to the normal choice only if the app has no read tool."""
+        t0 = time.perf_counter()
+        apps = restrict_apps or detect_target_apps(text) or None
+        top = self.trigger_rank(text, apps)[:5]
+        timer["rerank"] = timer.get("rerank", 0) + (time.perf_counter() - t0) * 1000
+        if not top:
+            return self.choose_tool(text, timer, restrict_apps=restrict_apps)
+        res = {"ranked": top, "apps": sorted(apps or []), "tool": None, "tie": None}
+        if top[0][1] >= (NONE_THRESHOLD_APP if apps else NONE_THRESHOLD):
+            res["tool"] = top[0][0]
+        return res
+
     def _collapse_duplicates(self, ranked):
         """Different apps can expose the same capability (a bundle app and its base app). Candidates whose tool
         embeddings are near-identical (cosine >= DUP_COS) are one choice; the one from the app with fewer tools
@@ -775,10 +863,23 @@ class Agent:
         for p in params:
             desc = f"{p['name'].replace('_', ' ')}: {p['desc']}"[:160]
             sch = sch.field(p["name"], dtype="list" if p["type"] == "list" else "str", description=desc)
-        try:
-            r = M["extract"].extract(text, sch, threshold=EXTRACT_THRESHOLD, include_confidence=True)
-        except Exception as e:  # never crash a turn on extraction
-            r = {}
+        ckey = (text, sname, tuple((p["name"], p["type"] == "list", p["desc"][:160]) for p in params))
+        with _CACHE_LOCK:                     # deterministic model: same text + same schema -> same result
+            hit = _EXTRACT_CACHE.get(ckey)
+            if hit is not None:
+                _EXTRACT_CACHE.move_to_end(ckey)
+                hit = copy.deepcopy(hit)
+        if hit is not None:
+            r = hit
+        else:
+            try:
+                r = M["extract"].extract(text, sch, threshold=EXTRACT_THRESHOLD, include_confidence=True)
+                with _CACHE_LOCK:
+                    _EXTRACT_CACHE[ckey] = copy.deepcopy(r)
+                    while len(_EXTRACT_CACHE) > 1000:
+                        _EXTRACT_CACHE.popitem(last=False)
+            except Exception as e:  # never crash a turn on extraction
+                r = {}
         rows = r.get(sname) or [{}]
         row = rows[0] if rows else {}
         vals, conf = {}, {}
@@ -1000,7 +1101,11 @@ class Agent:
                 if q.get("tool"):
                     prior |= cardsmod.entity_tokens(self.index.by_name[q["tool"]])
                     prior_apps.add(self.index.by_name[q["tool"]]["app"])
-            ch = self.choose_tool(sg["text"], timer, restrict_apps=sg.get("apps"), prior=prior, prior_apps=prior_apps)
+            if sg.get("trigger"):
+                s["kind"] = "trigger"
+                ch = self.choose_trigger(sg["text"], timer, restrict_apps=sg.get("apps"))
+            else:
+                ch = self.choose_tool(sg["text"], timer, restrict_apps=sg.get("apps"), prior=prior, prior_apps=prior_apps)
             s["ranked"], s["apps"] = ch["ranked"], ch["apps"]
             s["tool"], s["tie"] = ch["tool"], ch["tie"]
             if ch.get("unavailable"):
@@ -1018,6 +1123,7 @@ class Agent:
         # optional params need higher confidence than required ones (avoid junk fills)
         req = {p["name"] for p in tool["params"] if p["required"]}
         vals = {k: v for k, v in vals.items() if k in req or conf.get(k, 1) >= 0.6}
+        vals = {k: v for k, v in vals.items() if not cardsmod.junk_value(next((p for p in tool["params"] if p["name"] == k), None), v)}
         norm, notes = self.normalise(tool, vals, timer, s)
         if not merge:
             s["args"], s["arg_src"], s["conf"] = {}, {}, {}

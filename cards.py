@@ -231,6 +231,54 @@ def _num(v):
         return None
 
 
+ID_DESC_RE = re.compile(r"^\W*(?:the\s+)?(?:unique\s+|numeric\s+|internal\s+)?(?:id|identifier|uuid)\b|\b(?:id|identifier|uuid) of the\b", re.I)
+NAME_OK_RE = re.compile(r"\b(?:or|and/or)\s+(?:the\s+)?(?:display\s+)?name\b|\bname\s+or\b|\bor\s+(?:a\s+)?(?:title|handle|slug|username)\b", re.I)
+
+
+def id_only(p):
+    """A parameter that takes an opaque identifier and nothing else (by its schema): an id-kind name (folder_id, idList, ids) or a
+    description that says it is an id, unless the description also accepts a name ("ID or name of the channel")."""
+    if not p or p.get("type") not in ("str", "list"):
+        return False
+    nt = toks(p["name"])
+    d = p.get("desc") or ""
+    if NAME_OK_RE.search(d[:200]):
+        return False
+    return bool(nt) and (nt[-1] in ("id", "ids", "uuid") or nt[0] in ("id", "ids") or bool(ID_DESC_RE.search(d[:80])))
+
+
+def id_like(v):
+    """Looks like an identifier someone could actually pass (no spaces; digits, separators or a long opaque token), a link or a binding."""
+    x = str(v).strip()
+    if not x or is_bound(x) or HTTP_RE.match(x) or EMAIL_RE.match(x):
+        return bool(x)
+    if re.search(r"\s", x):
+        return False
+    return bool(re.search(r"\d", x)) or bool(re.search(r"[_\-:/.]", x)) or (len(x) >= 10 and not x.isalpha())
+
+
+def junk_value(p, v):
+    """A guessed value that cannot be right by the parameter's own schema: a plain name/phrase for an id-only
+    parameter. Such fields are left empty (and asked) instead of filled with a bad guess."""
+    if p is None or v is None or is_bound(v):
+        return False
+    if id_only(p):
+        items = v if isinstance(v, list) else [v]
+        return any(isinstance(x, str) and not id_like(x) for x in items)
+    return False
+
+
+def fragment_text(ft, tool):
+    """Free text that is only a leftover word of the command itself ("channel" from "post to the #finance channel"): a single word that names
+    one of the tool's own parameters or objects, or a generic word."""
+    w = re.findall(r"[A-Za-z0-9]+", ft or "")
+    if len(w) != 1:
+        return False
+    x = sing(w[0].lower())
+    own = {sing(t) for p in tool["params"] for t in toks(p["name"])} | entity_tokens(tool)
+    return x in own or x in GENERIC
+
+
 def is_bound(v):
     return isinstance(v, str) and BIND_RE.match(v.strip()) is not None
 
@@ -500,11 +548,14 @@ def prepare(agent, task, only=None):
             s["arg_src"][n] = f"auto: {note}"
             auto[n] = f"auto-linked to the {note}"
         # 2. the request's own words -> prompt/text/body/caption style field
+        byname = {p["name"]: p for p in tool["params"]}
         cand = [f for f in fields if (f["kind"] in ("text", "textarea") or (f["kind"] == "array" and (f.get("item") or {}).get("tp")))
                 and _empty(s["args"].get(f["name"]))]
         if not s.get("ft_done"):
             s["ft_done"] = True
             ft = free_text(s["text"], tool, app_words_of(agent, tool)) if cand else ""
+            if ft and fragment_text(ft, tool):
+                ft = ""
             if ft:
                 sc = _anchor_scores(cand)
                 order = sorted(range(len(cand)), key=lambda i: (-(cand[i]["required"]), -sc[i]))
@@ -512,6 +563,8 @@ def prepare(agent, task, only=None):
                 have = {str(v).strip().lower() for v in s["args"].values() if isinstance(v, str)}
                 pick = req[0] if req else next((i for i in order if cand[i]["kind"] == "textarea" and sc[i] >= 0.6), None)
                 overlaps = any(len(v) >= 3 and v in ft.lower() for v in have)      # the sentence's words are already used by another field
+                if pick is not None and junk_value(byname.get(cand[pick]["name"]), ft):
+                    pick = None                       # a phrase is never an opaque id: leave it empty, it is asked instead
                 if pick is not None and ft.lower() not in have and not (overlaps and not cand[pick]["required"]):
                     f = cand[pick]
                     s["args"][f["name"]] = [ft] if f["kind"] == "array" else ft

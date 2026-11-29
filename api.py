@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 import cards as C
 import engine
+import ui as UI
 
 SESSION_TTL = float(os.environ.get("NOLLM_SESSION_TTL", "1800"))
 MAX_SESSIONS = int(os.environ.get("NOLLM_MAX_SESSIONS", "64"))
@@ -89,7 +90,7 @@ def _tool_card(A, name, score=None):
 
 
 def _step(A, task, j, s, schema=False):
-    out = {"id": s["id"], "index": j, "text": s["text"], "status": s["status"], "link": s.get("link"), "condition": s.get("cond"),
+    out = {"id": s["id"], "index": j, "kind": s.get("kind", "action"), "text": s["text"], "status": s["status"], "link": s.get("link"), "condition": s.get("cond"),
            "loop": s.get("loop"), "depends_on": list(s.get("deps") or []), "tool": s.get("tool"), "dry_run": True}
     if s.get("unavailable"):
         out["unavailable"] = True
@@ -99,6 +100,8 @@ def _step(A, task, j, s, schema=False):
     ranked = s.get("ranked") or []
     out.update(_tool_card(A, s["tool"], ranked[0][1] if ranked and ranked[0][0] == s["tool"] else None))
     out["description"] = tl.get("desc")
+    if s.get("kind") == "trigger":
+        out["risky"] = False                        # a trigger only watches (read tool): never risky, never needs approval
     out["requires_approval"] = out["risky"] or out["writes"]
     out["args"] = {k: {"value": v, "source": (s.get("arg_src") or {}).get(k), "confidence": (s.get("conf") or {}).get(k),
                        "auto": (s.get("auto") or {}).get(k)} for k, v in (s.get("args") or {}).items()}
@@ -121,7 +124,7 @@ def _plan(A, sid, reply, dbg, schema=False):
                            "latency_ms": (dbg or {}).get("latency_ms", {}).get("total"),
                            "turn_type": (dbg or {}).get("turn_type")}
     if not t:
-        res.update(steps=[], links=[], risky=False, requires_approval=False)
+        res.update(steps=[], links=[], risky=False, requires_approval=False, ui=[], next_question=None)
         return res
     steps = [_step(A, t, j, s, schema) for j, s in enumerate(t["steps"])]
     order = {s["id"]: j for j, s in enumerate(t["steps"])}
@@ -139,6 +142,12 @@ def _plan(A, sid, reply, dbg, schema=False):
                         "needs_inputs": wf.get("inputs", []), "actions": ["accept", "remove", "add", "cancel"]}
     if pend.get("kind") == "unavailable":
         res["unavailable_steps"] = list(pend.get("blocked") or [])
+    try:
+        res["ui"] = UI.build(A, t) if t["status"] == "open" else []
+    except Exception as e:                     # the card view must keep working even if a UI piece fails
+        res["ui"], res["ui_error"] = [], f"{type(e).__name__}: {e}"
+    nq = UI.next_question(res["ui"])
+    res["next_question"] = nq["id"] if nq else None
     return res
 
 
@@ -150,6 +159,8 @@ async def lifespan(app):
     A = engine.Agent()                                   # touch the whole path once so the first real request is not slow
     A.cards = True
     A.handle("send an email to alex about the meeting")
+    A.reset()                                            # and the trigger / multi-step path (spaCy split, read-tool trigger ranking)
+    A.handle("When a new file is added to Dropbox, post a message on Slack and create a card in Trello")
     try:
         os.unlink(A.memory.path)
     except Exception:
@@ -279,6 +290,8 @@ def swap(body: SwapIn):
                 raise HTTPException(409, "This plan is not open any more.")
             if t.get("pending") and t["pending"].get("kind") not in ("cards", "workflow", "unavailable"):
                 raise HTTPException(409, f"Plan is waiting on: {t['pending'].get('kind')}")
+            if s.get("kind") == "trigger" and A.index.by_name[body.tool].get("cls") != "read":
+                raise HTTPException(422, "A trigger step watches for an event: pick a read/list/fetch tool.")
             A.swap_tool(body.step, body.tool)
             return _plan(A, sid, f"Step {body.step} now uses {body.tool}.", {}, body.include_schema)
         alts = [_tool_card(A, n, sc) for n, sc in (s.get("ranked") or []) if n != s.get("tool")][:4]
@@ -286,3 +299,85 @@ def swap(body: SwapIn):
         if body.query:
             found = [_tool_card(A, n, sc) for n, sc in (A.rank(body.query, None) or []) if n != s.get("tool")][:4]
         return {"session_id": sid, "step": body.step, "current": s.get("tool"), "alternatives": alts, "search": found, "dry_run": True}
+
+
+class AnswerIn(BaseModel):
+    session_id: str
+    step_id: str
+    field: str
+    value: Any = Field(description="the answer; text may contain variables like {trigger.sender}")
+    include_schema: bool = False
+
+
+class EditIn(BaseModel):
+    session_id: str
+    text: str = Field(min_length=1, max_length=500)
+    include_schema: bool = False
+
+
+class RunIn(BaseModel):
+    session_id: str
+
+
+def _open_plan(A):
+    t = A.active
+    if not t or t["status"] != "open":
+        raise HTTPException(409, "No open plan in this session.")
+    if (t.get("pending") or {}).get("kind") == "workflow":
+        raise HTTPException(409, "This is a workflow offer: accept it with /workflow first.")
+    return t
+
+
+def _set(body, src):
+    with _LOCK:
+        A = _get_session(body.session_id)
+        _open_plan(A)
+        try:
+            f, v = UI.set_value(A, body.step_id, body.field, body.value, src)
+        except KeyError as e:
+            raise HTTPException(422, str(e).strip("'\""))
+        tid = UI.trigger_id_of(A.active)
+        res = _plan(A, body.session_id, f"Set {f['name']} on {body.step_id}.", {}, body.include_schema)
+        res["set"] = {"step_id": body.step_id, "field": f["name"], "value": UI.to_ui(v, tid)}
+        return res
+
+
+@app.post("/answer", dependencies=[Depends(require_key)])
+def answer(body: AnswerIn):
+    """Answer one question from the ui array: sets that input and returns the updated plan; `next_question` / the first `question` piece is
+    what to ask next (none left -> the action card is ready)."""
+    return _set(body, "you answered")
+
+
+@app.post("/optional", dependencies=[Depends(require_key)])
+def optional(body: AnswerIn):
+    """Set one optional parameter (from an optional_fields piece). A null/empty value clears it."""
+    return _set(body, "you set it (optional)")
+
+
+@app.post("/edit", dependencies=[Depends(require_key)])
+def edit(body: EditIn):
+    """Free-text change: 'remove the Trello step', 'skip step 3', 'send it to #accounts instead', 'use Outlook instead',
+    'change the subject to Invoice received'. Only the affected step is re-planned."""
+    with _LOCK:
+        A = _get_session(body.session_id)
+        _open_plan(A)
+        r = UI.edit(A, body.text, {})
+        res = _plan(A, body.session_id, r["message"], {}, body.include_schema)
+        res["edit"] = r
+        return res
+
+
+@app.post("/run", dependencies=[Depends(require_key)])
+def run(body: RunIn):
+    """Test run (dry): simulates every step with its current inputs. Nothing is sent to any app."""
+    with _LOCK:
+        A = _get_session(body.session_id)
+        t = _open_plan(A)
+        if (t.get("pending") or {}).get("kind") != "cards":
+            raise HTTPException(409, f"Plan is waiting on: {(t.get('pending') or {}).get('kind')}")
+        reply = A.run_cards({})
+        res = _plan(A, body.session_id, reply, {}, False)
+        res["results"] = [{"step_id": s["id"], "tool": s.get("tool"), "status": s["status"], "args": s.get("final_args"), "result": s.get("result")}
+                          for s in A.active["steps"]]
+        return res

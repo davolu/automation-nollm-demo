@@ -157,3 +157,16 @@ Deployed on Streamlit Community Cloud from github.com/davolu/automation-nollm-de
 `api.py` wraps the engine (unchanged) in a FastAPI service, dry run only. See `Dockerfile.api`, `railway.json`, `requirements-api.txt`.
 `GET /health`, `POST /plan`, `POST /swap`, `POST /suggest`, `POST /workflow`. Optional `X-API-Key` header when `AUTOMATION_API_KEY` is set.
 Streamlit Cloud is unaffected (it builds from `requirements.txt` and `app.py`).
+
+### Chat-style planner (`ui` array, A2UI-like)
+Every `/plan`, `/swap`, `/answer`, `/optional`, `/edit` response carries `ui` (declarative pieces the client renders in order)
+and `next_question` (the id of the active question, or null):
+`summary` (trigger/action counts + app strip with per-step status), `trigger` ("When ..." + variables like `{trigger.subject}`),
+`question` (one per missing required field; kind text | choice | text_with_variables | date | number | boolean),
+`optional_fields` (per step, nothing filled), `action_card` (save / test_dry_run / cancel).
+- `POST /answer {session_id, step_id, field, value}` - set a required field (`{trigger.x}` variables are accepted).
+- `POST /optional {session_id, step_id, field, value}` - set an optional field.
+- `POST /edit {session_id, text}` - free-text edits: "remove the Trello step", "send it to #accounts instead", "use Outlook instead".
+- `POST /run {session_id}` - dry test run (simulated, nothing is sent).
+Triggers: an event clause (when / whenever / once / every time ...) becomes a `kind: "trigger"` step served by a read/list tool
+(polled); the catalogue has no Composio trigger metadata or output schemas, so trigger variables are inferred from descriptions.

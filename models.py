@@ -2,8 +2,17 @@
 import os, time, threading, gc, atexit, shutil, tempfile
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+_NT = os.environ.get("NOLLM_THREADS", "4")
+# a container sees the host's cores, not its CPU quota: cap every native thread pool (OpenMP/MKL/BLAS/Rayon) at the
+# quota, otherwise dozens of spinning threads get throttled by the CFS quota and every model call slows down
+for _v in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "RAYON_NUM_THREADS"):
+    os.environ.setdefault(_v, _NT)
 import torch
-torch.set_num_threads(int(os.environ.get("NOLLM_THREADS", "4")))
+torch.set_num_threads(int(_NT))
+try:
+    torch.set_num_interop_threads(1)      # one request at a time per worker: no inter-op parallelism needed
+except RuntimeError:
+    pass
 
 EMBED_ID = "BAAI/bge-small-en-v1.5"                  # MIT, 33M
 RERANK_ID = "cross-encoder/ms-marco-MiniLM-L6-v2"    # Apache-2.0, 23M (trained on MS MARCO: non-commercial data, see README)
