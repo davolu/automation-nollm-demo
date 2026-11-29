@@ -25,7 +25,7 @@ ENV HF_HOME=/app/.cache/huggingface \
 COPY models.py ./
 RUN python3 -c "import models; models.get(); print('models cached')"
 
-COPY api.py engine.py catalog.py apps.py cards.py workflow.py ./
+COPY api.py engine.py catalog.py apps.py cards.py workflow.py ui.py ./
 COPY data ./data
 
 # models are all on disk now: never reach out to the Hub at run time
